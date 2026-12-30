@@ -2,7 +2,7 @@
 
 Strime exists because conventional JSON parsers assume you want everything. They convert the entire input into an object graph, even when your application needs only a handful of fields. This is wasteful in contexts where data volume is high and latency budgets are tight—log aggregation, telemetry pipelines, edge functions. Strime takes a different path: it treats JSON as a structured byte stream, not a data structure waiting to be born.
 
-The fundamental insight is that most of the work a parser does is unnecessary if you already know what you're looking for. Strime inverts the relationship between parsing and querying. Instead of parsing first and filtering later, it filters during the parse itself, skipping byte ranges that fall outside the requested projection. The consequence is that the cost of processing a document becomes proportional to the size of the selected data, not the total payload.
+The fundamental insight is that most of the work a parser does is unnecessary if you already know what you're looking for. Strime inverts the relationship between parsing and querying. Instead of parsing first and filtering later, it filters during the parse itself, skipping byte ranges that fall outside the requested projection. Every input byte still contributes to validation time.
 
 ## Bytes Over Objects
 
@@ -20,9 +20,9 @@ The forward-only model shapes what Strime can and cannot do. Features that requi
 
 Strime offers two execution modes, each suited to different access patterns.
 
-In streaming mode, the engine reads the source once and emits results incrementally. This is the default and the mode that preserves constant memory overhead. It is ideal for processing large files, real-time log streams, or data arriving over a network connection.
+In streaming mode, the engine reads the source once and emits results incrementally. This is the default and the mode that preserves constant memory overhead. Root arrays are collected by default. Use `collectResults: false` with a sink to avoid retaining completed elements. Streaming is useful for processing large files, real-time log streams, or data arriving over a network connection.
 
-In indexed mode, available only for static buffers, Strime builds a lightweight index of root-level key positions on repeat queries. Subsequent queries can then skip directly to requested keys rather than scanning from the beginning. The index is ephemeral—tied to the buffer's identity and discarded when the instance is garbage collected. This mode trades a small indexing cost on the first pass for faster access on subsequent passes, making it suitable for scenarios where the same buffer is queried multiple times with different projections.
+The indexed option currently uses a full scan on each read. Starting at an arbitrary byte near a requested key loses the enclosing JSON context.
 
 ## Directives as Filters
 

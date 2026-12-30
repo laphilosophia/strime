@@ -84,22 +84,11 @@ async function runTest(testCase: TestCase): Promise<{
     const start = performance.now()
     const results: any[] = []
 
-    const emitMode = testCase.emitMode || 'object'
-
     await query(buffer, testCase.query, {
-      emitMode,
-      sink:
-        emitMode === 'flat'
-          ? {
-              onFlatMatch: (data) => {
-                results.push(data)
-              },
-            }
-          : {
-              onMatch: (data) => {
-                results.push(data)
-              },
-            },
+      collectResults: false,
+      onMatch(data) {
+        results.push(data)
+      },
     })
 
     const duration = performance.now() - start

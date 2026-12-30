@@ -1,189 +1,157 @@
 import { Engine } from '../core/engine'
 import { StrimeParser } from '../core/parser'
-import { Tokenizer, TokenType } from '../core/tokenizer'
+import { AbortError } from '../core/errors'
+import { FanOutLimits } from '../core/fan-out-guard'
+import { OutputSink, ProjectionResult, RecordMetadata } from '../core/sink'
 
 export type StrimeSource = string | Uint8Array | object | ReadableStream<Uint8Array>
 
 export type StrimeMode = 'streaming' | 'indexed'
 
 export interface StrimeOptions {
+  metadata?: boolean
+  allowPartial?: boolean
+  collectResults?: boolean
+  fanOutLimits?: FanOutLimits
   mode?: StrimeMode
   debug?: boolean
   signal?: AbortSignal
   budget?: { maxMatches?: number; maxBytes?: number; maxDurationMs?: number }
-  onMatch?: (data: any) => void
-  sink?: import('../core/sink').OutputSink
+  onMatch?: (data: any, metadata?: RecordMetadata) => void
+  sink?: OutputSink
   emitMode?: 'object' | 'raw'
 }
 
-export interface StrimeInstance {
-  read: <T = any>(schema: string) => Promise<T>
+type ReadMode = 'data' | 'metadata' | 'stream'
+type ReadResult<T, Mode extends ReadMode> = Mode extends 'stream'
+  ? undefined
+  : Mode extends 'metadata'
+    ? ProjectionResult<T>
+    : T
+
+export interface StrimeInstance<Mode extends ReadMode = 'data'> {
+  read: <T = any>(schema: string) => Promise<ReadResult<T, Mode>>
 }
 
-/**
- * Strime Instance Manager
- * Manages the lifecycle of a Strime source, including optional indexing.
- *
- * LifeCycle:
- * - Index is ephemeral and tied to the instance.
- * - Source is immutable once passed to build().
- * - Indexed mode is opt-in to maintain O(1) memory guarantees by default.
- */
-export function build(source: StrimeSource, options: StrimeOptions = {}): StrimeInstance {
-  let rootIndex: Map<string, number> | undefined
-  let queryCount = 0
-  const mode = options.mode || 'streaming'
-
-  const instance: StrimeInstance = {
-    read: async <T = any>(schema: string): Promise<T> => {
-      queryCount++
-      const parser = new StrimeParser(schema)
-      const map = parser.parse()
-
-      // Collect async sink promises for backpressure
-      const pendingPromises: Promise<void>[] = []
-
-      // Wrap sink to collect promises (for both buffer and stream modes)
-      const wrappedSink = options.sink
+export function build(
+  source: StrimeSource,
+  options: StrimeOptions & { collectResults: false }
+): StrimeInstance<'stream'>
+export function build(
+  source: StrimeSource,
+  options: StrimeOptions & { metadata: true; collectResults?: true }
+): StrimeInstance<'metadata'>
+export function build(
+  source: StrimeSource,
+  options?: StrimeOptions & { metadata?: false; collectResults?: true }
+): StrimeInstance
+export function build(source: StrimeSource, options?: StrimeOptions): StrimeInstance<ReadMode>
+export function build(source: StrimeSource, options: StrimeOptions = {}): StrimeInstance<ReadMode> {
+  // An arbitrary index offset lacks the enclosing JSON grammar and key context.
+  // Until the index stores complete verified ranges, always start at byte zero.
+  return {
+    async read<T = any>(schema: string): Promise<T> {
+      const sink = options.sink ?? (options.onMatch ? { onMatch: options.onMatch } : undefined)
+      let pending: Promise<void> | undefined
+      // Keep sync sinks synchronous. Serialize async writes within a bounded
+      // input window, then wait before consuming the next window.
+      function deliver(write: () => void | Promise<void>) {
+        if (pending) pending = pending.then(write)
+        else {
+          const result = write()
+          if (result) pending = Promise.resolve(result)
+        }
+      }
+      const wrapped: OutputSink | undefined = sink
         ? {
-            onMatch: (data: any) => {
-              const result = options.sink!.onMatch?.(data)
-              if (result instanceof Promise) {
-                pendingPromises.push(result)
-              }
+            onMatch: (value, meta) => {
+              deliver(() => (meta ? sink.onMatch?.(value, meta) : sink.onMatch?.(value)))
             },
-            onRawMatch: (chunk: Uint8Array) => {
-              const result = options.sink!.onRawMatch?.(chunk)
-              if (result instanceof Promise) {
-                pendingPromises.push(result)
-              }
+            onRawMatch: (bytes, meta) => {
+              deliver(() => (meta ? sink.onRawMatch?.(bytes, meta) : sink.onRawMatch?.(bytes)))
             },
-            onStats: options.sink.onStats,
           }
         : undefined
-
-      // Auto-wrap selection if it looks like an object-selector but source might be an array
-      // In Strime, if root is array, the Engine applies selection to its elements.
-      const engine = new Engine(map, {
-        debug: options.debug,
-        signal: options.signal,
-        budget: options.budget,
-        onMatch: options.onMatch,
-        sink: wrappedSink,
-        emitMode: options.emitMode,
-      })
-
-      if (source instanceof ReadableStream) {
-        if (mode === 'indexed') {
-          console.warn(
-            '[Strime] Indexed mode is not supported for ReadableStream. Falling back to streaming.'
-          )
-        }
-
-        const reader = source.getReader()
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          engine.processChunk(value)
-        }
-
-        // Wait for all pending async sink operations
-        await Promise.all(pendingPromises)
-
-        if (options.sink?.onStats) {
-          options.sink.onStats(engine.getStats())
-        }
-
-        // Graceful shutdown - call onDrain if present
-        await options.sink?.onDrain?.()
-
-        const res = engine.getResult()
-        // If we have an onMatch handler, and the result is the root array itself,
-        // we've already emitted its elements. Returning the full array here
-        // is standard for read(), but for subscribe() we need to be careful.
-        return res as T
-      }
-
-      const buffer = prepareBuffer(source)
-
-      // Progressive indexing: only if mode is 'indexed' and it's a repeat query
-      if (mode === 'indexed' && queryCount > 1 && !rootIndex && buffer.length > 1024 * 1024) {
-        rootIndex = buildRootIndex(buffer)
-      }
-
-      let startOffset = 0
-      if (mode === 'indexed' && rootIndex) {
-        const rootKeys = Object.keys(map)
-        let minOffset = Infinity
-        for (const key of rootKeys) {
-          const offset = rootIndex.get(key)
-          if (offset !== undefined && offset < minOffset) {
-            minOffset = offset
+      try {
+        const map = new StrimeParser(schema).parse()
+        const engine = new Engine(map, { ...options, sink: wrapped })
+        async function consume(bytes: Uint8Array) {
+          if (!sink) {
+            engine.processChunk(bytes)
+            return
+          }
+          for (let i = 0; i < bytes.length; i += 4096) {
+            engine.processChunk(bytes.subarray(i, i + 4096))
+            if (pending) {
+              await pending
+              pending = undefined
+            }
           }
         }
-        if (minOffset !== Infinity) {
-          // Jump to the first needed key with a safety cushion
-          startOffset = Math.max(0, minOffset - 50)
-        }
+
+        if (source instanceof ReadableStream) {
+          const reader = source.getReader()
+          const cancel = () => {
+            void reader.cancel().catch(() => {})
+          }
+          const signal = options.signal
+          try {
+            signal?.addEventListener('abort', cancel, { once: true })
+            while (true) {
+              if (signal?.aborted) throw new AbortError()
+              const { done, value } = await reader.read()
+              if (signal?.aborted) throw new AbortError()
+              if (done) break
+              await consume(value)
+            }
+          } finally {
+            signal?.removeEventListener('abort', cancel)
+            reader.releaseLock()
+          }
+        } else await consume(prepareBuffer(source))
+        const result = engine.getResult()
+        if (pending) await pending
+        if (options.signal?.aborted) throw new AbortError()
+        options.sink?.onStats?.(engine.getStats())
+        await options.sink?.onDrain?.()
+        return result as T
+      } catch (error) {
+        // Preserve the original failure even if an outstanding write also fails.
+        await pending?.catch(() => {})
+        await options.sink?.onAbort?.().catch(() => {})
+        throw error
       }
-
-      const result = engine.execute(buffer.subarray(startOffset)) as T
-
-      // Wait for all pending async sink operations
-      await Promise.all(pendingPromises)
-
-      // Graceful shutdown - call onDrain if present
-      await options.sink?.onDrain?.()
-
-      return result
     },
   }
-
-  return instance
 }
 
-/**
- * Build an index of root-level keys and their byte positions.
- * This enables the indexed mode to skip directly to requested keys.
- *
- * @param buffer - JSON buffer to index
- * @returns Map of key names to their byte positions
- */
-function buildRootIndex(buffer: Uint8Array): Map<string, number> {
-  const index = new Map<string, number>()
-  const tokenizer = new Tokenizer()
-  let depth = 0
-  let currentKey: string | null = null
-
-  for (const token of tokenizer.tokenize(buffer)) {
-    if (token.type === TokenType.LEFT_BRACE || token.type === TokenType.LEFT_BRACKET) {
-      depth++
-    } else if (token.type === TokenType.RIGHT_BRACE || token.type === TokenType.RIGHT_BRACKET) {
-      depth--
-      // Early exit: if we've exited the root object and have keys, we're done
-      if (depth === 0 && index.size > 0) {
-        break
-      }
-    } else if (depth === 1 && token.type === TokenType.STRING && currentKey === null) {
-      // At root level, found a potential key
-      currentKey = token.value as string
-    } else if (depth === 1 && token.type === TokenType.COLON && currentKey !== null) {
-      // Found the colon after a key, record the position
-      index.set(currentKey, token.start)
-      currentKey = null
-    }
-  }
-
-  return index
-}
-
-export async function query<T = any>(
+export function query<T = unknown>(
+  source: StrimeSource,
+  schema: string,
+  options: StrimeOptions & { collectResults: false }
+): Promise<ReadResult<T, 'stream'>>
+export function query<T = unknown>(
+  source: StrimeSource,
+  schema: string,
+  options: StrimeOptions & { metadata: true; collectResults?: true }
+): Promise<ProjectionResult<T>>
+export function query<T = any>(
+  source: StrimeSource,
+  schema: string,
+  options?: StrimeOptions & { metadata?: false; collectResults?: true }
+): Promise<T>
+export function query<T = unknown>(
   source: StrimeSource,
   schema: string,
   options?: StrimeOptions
-): Promise<T> {
+): Promise<ReadResult<T, ReadMode>>
+export async function query(
+  source: StrimeSource,
+  schema: string,
+  options?: StrimeOptions
+): Promise<unknown> {
   const { read } = build(source, options)
-  return read<T>(schema)
+  return read<unknown>(schema)
 }
 
 function prepareBuffer(source: StrimeSource): Uint8Array {

@@ -126,7 +126,7 @@ strime --ndjson --max-line-length 52428800 huge.log "{ id }"
 | Aspect | Strime | jq |
 |--------|-----|-----|
 | Performance | Optimized for throughput | General purpose |
-| Memory | O(1) constant | O(N) |
+| Memory | Projected result or one NDJSON row plus parser state | O(N) |
 | Syntax | GraphQL-like | Custom DSL |
 | Streaming | Native | Limited |
 | Transformations | Projection only | Full manipulation |

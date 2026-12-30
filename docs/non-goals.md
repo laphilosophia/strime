@@ -34,9 +34,7 @@ Operations like "flatten this nested object into a list" or "merge these two fie
 
 ## Persistent Indexing
 
-Strime indexes are ephemeral and memory-bound.
-
-The optional indexed mode builds a lightweight key-position map for `Uint8Array` buffers, but this index exists only in memory and is discarded when the instance is garbage collected. There is no disk-based indexing, no index persistence across process restarts, and no shared index between instances.
+Indexed reads currently use a full scan. There is no disk-based indexing, no index persistence across process restarts, and no shared index between instances.
 
 Persistent indexing would require a storage layer, serialization format, and invalidation strategy—concerns that belong to a database, not a streaming projection engine.
 

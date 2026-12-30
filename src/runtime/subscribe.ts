@@ -1,8 +1,10 @@
-import { Engine } from '../core/engine'
-import { StrimeParser } from '../core/parser'
+import { query } from './index'
+import type { RecordMetadata } from '../core/sink'
 
 export interface SubscriptionOptions {
-  onMatch: (data: any) => void
+  onMatch: (data: any, metadata?: RecordMetadata) => unknown
+  metadata?: boolean
+  allowPartial?: boolean
   onComplete?: () => void
   onError?: (err: Error) => void
   debug?: boolean
@@ -24,45 +26,36 @@ export function subscribe(
   schema: string,
   options: SubscriptionOptions
 ): StrimeSubscription {
-  const parser = new StrimeParser(schema)
-  const map = parser.parse()
-
-  const engine = new Engine(map, {
-    debug: options.debug,
-    onMatch: options.onMatch,
-    signal: options.signal,
-    budget: options.budget,
-  })
-
-  const reader = stream.getReader()
+  const controller = new AbortController()
   let active = true
-
-  const process = async () => {
-    try {
-      while (active) {
-        const { done, value } = await reader.read()
-        if (done) {
-          options.onComplete?.()
-          break
-        }
-
-        if (options.signal?.aborted) throw new Error('Aborted')
-
-        engine.processChunk(value)
-      }
-    } catch (err: any) {
-      if (active) options.onError?.(err)
-    } finally {
-      reader.releaseLock()
-    }
-  }
-
-  process()
-
+  const signal = options.signal
+    ? AbortSignal.any([controller.signal, options.signal])
+    : controller.signal
+  void query(stream, schema, {
+    signal,
+    debug: options.debug,
+    budget: options.budget,
+    metadata: options.metadata,
+    allowPartial: options.allowPartial,
+    collectResults: false,
+    sink: {
+      onMatch(value, meta) {
+        if (!active || signal.aborted) return
+        const result = meta ? options.onMatch(value, meta) : options.onMatch(value)
+        if (result instanceof Promise) return result as Promise<void>
+      },
+    },
+  })
+    .then(() => {
+      if (active) options.onComplete?.()
+    })
+    .catch((error) => {
+      if (active) options.onError?.(error)
+    })
   return {
-    unsubscribe: () => {
+    unsubscribe() {
       active = false
-      reader.cancel()
+      controller.abort()
     },
   }
 }

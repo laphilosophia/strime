@@ -22,349 +22,314 @@ export interface Token {
   end: number
 }
 
-export class Tokenizer {
-  private state: 'IDLE' | 'STRING' | 'STRING_ESCAPE' | 'NUMBER' | 'LITERAL' = 'IDLE'
-  private buffer = new Uint8Array(65536)
-  private bufferOffset = 0
-  private literalTarget = ''
-  private literalType: TokenType = TokenType.NULL
-  private pos = 0
-  private startPos = 0
-  private decoder = new TextDecoder()
-  private stringCache = new Map<string, string>()
-  private reusableToken: Token = { type: TokenType.NULL, start: 0, end: 0 }
+type State = 'idle' | 'string' | 'escape' | 'unicode' | 'number' | 'literal'
+type NumberState =
+  | 'sign'
+  | 'zero'
+  | 'integer'
+  | 'point'
+  | 'fraction'
+  | 'exponent'
+  | 'exponentSign'
+  | 'digits'
 
-  private debug = false
-  private signal?: AbortSignal
-  private aborted = false
+interface TokenizerOptions {
+  debug?: boolean
+  signal?: AbortSignal
+  /** Internal projection hooks. Standalone callers receive all values. */
+  materialize?: () => boolean
+  recoverSeparator?: (byte: number, position: number) => boolean
+  onStart?: (byte: number, position: number) => void
+}
+
+export class Tokenizer {
+  private state: State = 'idle'
+  private numberState: NumberState = 'zero'
+  private buffer = new Uint8Array(65536)
+  private length = 0
+  private literal = ''
+  private literalType = TokenType.NULL
+  private pos = 0
+  private start = 0
+  private escaped = false
+  private hexLeft = 0
+  private continuation = 0
+  private minByte = 128
+  private maxByte = 191
+  private keep = true
+  private decoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true })
+  private stringCache: string[] = []
+  private token: Token = { type: TokenType.NULL, start: 0, end: 0 }
 
   constructor(
-    private source?: Uint8Array,
-    options?: { debug?: boolean; signal?: AbortSignal }
-  ) {
-    this.debug = options?.debug ?? false
-    this.signal = options?.signal
-    if (this.signal) {
-      if (this.signal.aborted) {
-        this.aborted = true
-      } else {
-        this.signal.addEventListener(
-          'abort',
-          () => {
-            this.aborted = true
-          },
-          { once: true }
-        )
-      }
-    }
-  }
+    _source?: Uint8Array,
+    private options: TokenizerOptions = {}
+  ) {}
 
   public reset() {
-    this.state = 'IDLE'
-    this.bufferOffset = 0
-    this.pos = 0
-    this.startPos = 0
+    this.state = 'idle'
+    this.pos = this.start = this.length = 0
+    this.continuation = 0
+    this.minByte = 128
+    this.maxByte = 191
   }
 
-  /**
-   * Process a chunk of JSON data using callback pattern.
-   *
-   * This is the high-performance API optimized for streaming with zero allocation.
-   * The token object passed to the callback is reused for performance - if you need
-   * to store tokens, you must clone them.
-   *
-   * @param chunk - Uint8Array containing JSON data to process
-   * @param onToken - Callback invoked for each token
-   */
-  public processChunk(
-    chunk: Uint8Array,
-    onToken: (token: Token) => void,
-    check?: () => void
-  ): void {
-    const len = chunk.length
-    // Fast path: check once per chunk
-    if (this.aborted) throw new AbortError()
-
-    for (let i = 0; i < len; i++) {
-      if ((i & 32767) === 0) {
-        if (this.aborted) throw new AbortError()
-        check?.()
-      }
-
-      const byte = chunk[i]
-      const currentPos = this.pos
-      this.pos++
-
-      if (this.state === 'IDLE') {
-        switch (byte) {
-          case 123:
-            this.emit(TokenType.LEFT_BRACE, currentPos, this.pos, onToken)
-            break
-          case 125:
-            this.emit(TokenType.RIGHT_BRACE, currentPos, this.pos, onToken)
-            break
-          case 91:
-            this.emit(TokenType.LEFT_BRACKET, currentPos, this.pos, onToken)
-            break
-          case 93:
-            this.emit(TokenType.RIGHT_BRACKET, currentPos, this.pos, onToken)
-            break
-          case 58:
-            this.emit(TokenType.COLON, currentPos, this.pos, onToken)
-            break
-          case 44:
-            this.emit(TokenType.COMMA, currentPos, this.pos, onToken)
-            break
-          case 34: // "
-            this.state = 'STRING'
-            this.bufferOffset = 0
-            this.startPos = currentPos
-            break
-          case 116:
-            this.startLiteral('true', TokenType.TRUE, byte, currentPos)
-            break
-          case 102:
-            this.startLiteral('false', TokenType.FALSE, byte, currentPos)
-            break
-          case 110:
-            this.startLiteral('null', TokenType.NULL, byte, currentPos)
-            break
-          case 32:
-          case 9:
-          case 10:
-          case 13:
-            break // Whitespace
-          default:
-            if ((byte >= 48 && byte <= 57) || byte === 45) {
-              this.state = 'NUMBER'
-              this.buffer[0] = byte
-              this.bufferOffset = 1
-              this.startPos = currentPos
-            }
-            break
-        }
-      } else if (this.state === 'STRING') {
-        if (byte === 34) {
-          this.emit(TokenType.STRING, this.startPos, this.pos, onToken, this.decodeBuffer())
-          this.state = 'IDLE'
-        } else if (byte === 92) {
-          this.state = 'STRING_ESCAPE'
-        } else {
-          this.buffer[this.bufferOffset++] = byte
-        }
-      } else if (this.state === 'STRING_ESCAPE') {
-        this.buffer[this.bufferOffset++] = byte
-        this.state = 'STRING'
-      } else if (this.state === 'NUMBER') {
-        if (
-          (byte >= 48 && byte <= 57) ||
-          byte === 46 ||
-          byte === 101 ||
-          byte === 69 ||
-          byte === 45 ||
-          byte === 43
-        ) {
-          this.buffer[this.bufferOffset++] = byte
-        } else {
-          const val = this.parseNumber()
-          this.emit(TokenType.NUMBER, this.startPos, currentPos, onToken, val)
-          this.state = 'IDLE'
-          i--
-          this.pos--
-        }
-      } else if (this.state === 'LITERAL') {
-        this.buffer[this.bufferOffset++] = byte
-        if (this.bufferOffset === this.literalTarget.length) {
-          const actual = this.decodeBuffer()
-          if (actual === this.literalTarget) {
-            this.emit(this.literalType, this.startPos, this.pos, onToken)
-            this.state = 'IDLE'
-          } else {
-            throw new TokenizationError(
-              `Invalid literal: expected '${this.literalTarget}', got '${actual}'`,
-              this.startPos
-            )
-          }
-        }
-      }
-    }
+  /** The callback receives a reusable token. Clone it before retaining it. */
+  public processChunk(chunk: Uint8Array, onToken: (token: Token) => void, check?: () => void) {
+    const base = this.pos
+    this.checkAbort()
+    while (this.scan(chunk, base, check)) onToken(this.token)
   }
 
-  private emit(
-    type: TokenType,
-    start: number,
-    end: number,
-    onToken: (t: Token) => void,
-    value?: unknown
-  ): void {
-    this.reusableToken.type = type
-    this.reusableToken.start = start
-    this.reusableToken.end = end
-    this.reusableToken.value = value
-    onToken(this.reusableToken)
-  }
-
-  private parseNumber(): number {
-    const len = this.bufferOffset
-    // Fast path for positive integers
-    let res = 0
-    let isSimple = true
-    for (let i = 0; i < len; i++) {
-      const b = this.buffer[i]
-      if (b >= 48 && b <= 57) {
-        res = res * 10 + (b - 48)
-      } else {
-        isSimple = false
-        break
-      }
-    }
-    if (isSimple) return res
-    return parseFloat(this.decoder.decode(this.buffer.subarray(0, len)))
-  }
-
-  /**
-   * Process chunk and yield tokens as an iterator.
-   */
   public *tokenize(chunk: Uint8Array): Generator<Token, void, undefined> {
-    const len = chunk.length
-    if (this.aborted) throw new AbortError()
+    const base = this.pos
+    this.checkAbort()
+    while (this.scan(chunk, base)) yield { ...this.token }
+  }
 
-    for (let i = 0; i < len; i++) {
-      if ((i & 32767) === 0) {
-        if (this.aborted) throw new AbortError()
-      }
-
-      const byte = chunk[i]
-      const currentPos = this.pos
-      this.pos++
-
-      if (this.state === 'IDLE') {
-        switch (byte) {
-          case 123:
-            yield this.createToken(TokenType.LEFT_BRACE, currentPos, this.pos)
-            break
-          case 125:
-            yield this.createToken(TokenType.RIGHT_BRACE, currentPos, this.pos)
-            break
-          case 91:
-            yield this.createToken(TokenType.LEFT_BRACKET, currentPos, this.pos)
-            break
-          case 93:
-            yield this.createToken(TokenType.RIGHT_BRACKET, currentPos, this.pos)
-            break
-          case 58:
-            yield this.createToken(TokenType.COLON, currentPos, this.pos)
-            break
-          case 44:
-            yield this.createToken(TokenType.COMMA, currentPos, this.pos)
-            break
-          case 34:
-            this.state = 'STRING'
-            this.bufferOffset = 0
-            this.startPos = currentPos
-            break
-          case 116:
-            this.startLiteral('true', TokenType.TRUE, byte, currentPos)
-            break
-          case 102:
-            this.startLiteral('false', TokenType.FALSE, byte, currentPos)
-            break
-          case 110:
-            this.startLiteral('null', TokenType.NULL, byte, currentPos)
-            break
-          case 32:
-          case 9:
-          case 10:
-          case 13:
-            break
-          default:
-            if ((byte >= 48 && byte <= 57) || byte === 45) {
-              this.state = 'NUMBER'
-              this.buffer[0] = byte
-              this.bufferOffset = 1
-              this.startPos = currentPos
-            }
-            break
-        }
-      } else if (this.state === 'STRING') {
-        if (byte === 34) {
-          yield this.createToken(TokenType.STRING, this.startPos, this.pos, this.decodeBuffer())
-          this.state = 'IDLE'
-        } else if (byte === 92) {
-          this.state = 'STRING_ESCAPE'
-        } else {
-          this.buffer[this.bufferOffset++] = byte
-        }
-      } else if (this.state === 'STRING_ESCAPE') {
-        this.buffer[this.bufferOffset++] = byte
-        this.state = 'STRING'
-      } else if (this.state === 'NUMBER') {
-        if (
-          (byte >= 48 && byte <= 57) ||
-          byte === 46 ||
-          byte === 101 ||
-          byte === 69 ||
-          byte === 45 ||
-          byte === 43
-        ) {
-          this.buffer[this.bufferOffset++] = byte
-        } else {
-          const val = this.parseNumber()
-          yield this.createToken(TokenType.NUMBER, this.startPos, currentPos, val)
-          this.state = 'IDLE'
-          i--
-          this.pos--
-        }
-      } else if (this.state === 'LITERAL') {
-        this.buffer[this.bufferOffset++] = byte
-        if (this.bufferOffset === this.literalTarget.length) {
-          const actual = this.decodeBuffer()
-          if (actual === this.literalTarget) {
-            yield this.createToken(this.literalType, this.startPos, this.pos)
-            this.state = 'IDLE'
-          } else {
-            throw new TokenizationError(
-              `Invalid literal: expected '${this.literalTarget}', got '${actual}'`,
-              this.startPos
-            )
-          }
-        }
-      }
-    }
+  /** Flush a trailing number and reject incomplete tokens at end of input. */
+  public finish(onToken: (token: Token) => void) {
+    this.checkAbort()
+    if (this.state === 'number') {
+      this.endNumber()
+      onToken(this.token)
+    } else if (this.state !== 'idle') throw new TokenizationError('Incomplete JSON token', this.pos)
   }
 
   public nextToken(): Token {
+    if (this.state === 'number') {
+      this.endNumber()
+      return { ...this.token }
+    }
+    this.finish(() => {})
     return { type: TokenType.EOF, start: this.pos, end: this.pos }
   }
 
-  private createToken(type: TokenType, start: number, end: number, value?: unknown): Token {
-    return { type, start, end, value }
+  private checkAbort() {
+    if (this.options.signal?.aborted) throw new AbortError()
   }
 
-  private startLiteral(target: string, type: TokenType, firstByte: number, startPos: number) {
-    this.state = 'LITERAL'
-    this.literalTarget = target
-    this.literalType = type
-    this.buffer[0] = firstByte
-    this.bufferOffset = 1
-    this.startPos = startPos
-  }
-
-  private decodeBuffer(): string {
-    const len = this.bufferOffset
-    if (len === 0) return ''
-    if (len < 32) {
-      let cacheKey = ''
-      for (let i = 0; i < len; i++) {
-        cacheKey += String.fromCharCode(this.buffer[i])
+  private scan(chunk: Uint8Array, base: number, check?: () => void): boolean {
+    for (let i = this.pos - base; i < chunk.length; i++) {
+      if ((i & 32767) === 0) {
+        this.checkAbort()
+        check?.()
       }
-      const cached = this.stringCache.get(cacheKey)
-      if (cached !== undefined) return cached
-      if (this.stringCache.size < 500) {
-        this.stringCache.set(cacheKey, cacheKey)
+      const b = chunk[i]
+      const at = this.pos++
+      if (this.state === 'idle') {
+        if (b === 32 || b === 9 || b === 10 || b === 13) continue
+        this.start = at
+        this.options.onStart?.(b, at)
+        switch (b) {
+          case 123:
+            return this.emit(TokenType.LEFT_BRACE)
+          case 125:
+            return this.emit(TokenType.RIGHT_BRACE)
+          case 91:
+            return this.emit(TokenType.LEFT_BRACKET)
+          case 93:
+            return this.emit(TokenType.RIGHT_BRACKET)
+          case 58:
+            return this.emit(TokenType.COLON)
+          case 44:
+            return this.emit(TokenType.COMMA)
+          case 116:
+            this.startLiteral('true', TokenType.TRUE)
+            break
+          case 102:
+            this.startLiteral('false', TokenType.FALSE)
+            break
+          case 110:
+            this.startLiteral('null', TokenType.NULL)
+            break
+          case 34:
+            this.state = 'string'
+            this.keep = this.options.materialize?.() ?? true
+            this.escaped = false
+            this.length = 0
+            break
+          default:
+            if (b !== 45 && (b < 48 || b > 57)) {
+              if (this.options.recoverSeparator?.(b, at)) continue
+              throw new TokenizationError('Unexpected JSON byte', at)
+            }
+            this.state = 'number'
+            this.numberState = b === 45 ? 'sign' : b === 48 ? 'zero' : 'integer'
+            this.keep = this.options.materialize?.() ?? true
+            this.length = 0
+            if (this.keep) this.append(b)
+        }
+      } else if (this.state === 'string') {
+        if (b >= 128 || this.continuation) this.validateUTF8(b, at)
+        else if (b === 34)
+          return this.emit(TokenType.STRING, this.keep ? this.decodeString() : undefined)
+        else if (b === 92) {
+          this.escaped = true
+          this.state = 'escape'
+        } else if (b < 32) throw new TokenizationError('Unescaped control character', at)
+        else if (!this.keep || this.length >= 32) {
+          // Scan ordinary ASCII in one run, stopping before the next budget
+          // check or any byte needing JSON or UTF-8 state transitions.
+          const limit = Math.min(chunk.length, i + 32768 - (i & 32767))
+          let end = i + 1
+          while (end < limit) {
+            const next = chunk[end]
+            if (next < 32 || next >= 128 || next === 34 || next === 92) break
+            end++
+          }
+          if (this.keep && end - i < 16) {
+            // Avoid constructing a typed-array view for short runs between
+            // escapes or multibyte characters.
+            for (let j = i; j < end; j++) this.append(chunk[j])
+          } else if (this.keep) {
+            const size = end - i
+            if (this.length + size > this.buffer.length) this.grow()
+            this.buffer.set(chunk.subarray(i, end), this.length)
+            this.length += size
+          }
+          this.pos += end - i - 1
+          i = end - 1
+          continue
+        }
+        if (this.keep) this.append(b)
+      } else if (this.state === 'escape') {
+        if (b === 117) {
+          this.state = 'unicode'
+          this.hexLeft = 4
+        } else {
+          if (!'"\\/bfnrt'.includes(String.fromCharCode(b)))
+            throw new TokenizationError('Invalid JSON escape', at)
+          this.state = 'string'
+        }
+        if (this.keep) this.append(b)
+      } else if (this.state === 'unicode') {
+        if (!((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)))
+          throw new TokenizationError('Invalid Unicode escape', at)
+        if (--this.hexLeft === 0) this.state = 'string'
+        if (this.keep) this.append(b)
+      } else if (this.state === 'number') {
+        if (!this.numberByte(b)) {
+          this.pos-- // delimiter belongs to the next token
+          return this.endNumber()
+        }
+        if (this.keep) this.append(b)
+      } else {
+        if (b !== this.literal.charCodeAt(at - this.start))
+          throw new TokenizationError('Invalid literal, expected ' + this.literal, at)
+        if (this.pos - this.start === this.literal.length) return this.emit(this.literalType)
       }
-      return cacheKey
     }
-    return this.decoder.decode(this.buffer.subarray(0, len))
+    return false
+  }
+
+  private emit(type: TokenType, value?: unknown): true {
+    this.state = 'idle'
+    this.token.type = type
+    this.token.start = this.start
+    this.token.end = this.pos
+    this.token.value = value
+    return true
+  }
+
+  private startLiteral(literal: string, type: TokenType) {
+    this.state = 'literal'
+    this.literal = literal
+    this.literalType = type
+  }
+
+  private grow() {
+    const next = new Uint8Array(this.buffer.length * 2)
+    next.set(this.buffer)
+    this.buffer = next
+  }
+
+  private append(b: number) {
+    if (this.length === this.buffer.length) this.grow()
+    this.buffer[this.length++] = b
+  }
+
+  // Validate skipped strings too, without buffering them. Restrict the first
+  // continuation byte to exclude overlong encodings, surrogates and > U+10FFFF.
+  private validateUTF8(b: number, at: number) {
+    if (this.continuation) {
+      if (b < this.minByte || b > this.maxByte)
+        throw new TokenizationError('Invalid UTF-8 continuation', at)
+      this.continuation--
+      this.minByte = 128
+      this.maxByte = 191
+      return
+    }
+    if (b < 0xc2 || b > 0xf4) throw new TokenizationError('Invalid UTF-8 lead byte', at)
+    this.continuation = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3
+    if (b === 0xe0) this.minByte = 0xa0
+    if (b === 0xed) this.maxByte = 0x9f
+    if (b === 0xf0) this.minByte = 0x90
+    if (b === 0xf4) this.maxByte = 0x8f
+  }
+
+  private decodeString(): string {
+    if (!this.escaped && this.length < 32) {
+      if (!this.length) return ''
+      // Look up a candidate without allocating a temporary string. The slot
+      // is only a hint: verify every byte before returning the cached value.
+      const slot = (this.length * 31 + this.buffer[0] * 17 + this.buffer[this.length - 1]) & 511
+      const cached = this.stringCache[slot]
+      if (cached?.length === this.length) {
+        let i = 0
+        while (i < this.length && this.buffer[i] === cached.charCodeAt(i)) i++
+        if (i === this.length) return cached
+      }
+      let key = ''
+      for (let i = 0; i < this.length; i++) {
+        if (this.buffer[i] >= 128) return this.decoder.decode(this.buffer.subarray(0, this.length))
+        key += String.fromCharCode(this.buffer[i])
+      }
+      this.stringCache[slot] = key
+      return key
+    }
+    const text = this.decoder.decode(this.buffer.subarray(0, this.length))
+    return this.escaped ? JSON.parse('"' + text + '"') : text
+  }
+
+  private numberByte(b: number): boolean {
+    const state = this.numberState
+    if (b >= 48 && b <= 57) {
+      if (state === 'zero') throw new TokenizationError('Leading zero in number', this.pos - 1)
+      if (state === 'sign') this.numberState = b === 48 ? 'zero' : 'integer'
+      else if (state === 'point') this.numberState = 'fraction'
+      else if (state === 'exponent' || state === 'exponentSign') this.numberState = 'digits'
+    } else if (b === 46 && (state === 'integer' || state === 'zero')) this.numberState = 'point'
+    else if (
+      (b === 69 || b === 101) &&
+      (state === 'integer' || state === 'zero' || state === 'fraction')
+    )
+      this.numberState = 'exponent'
+    else if ((b === 43 || b === 45) && state === 'exponent') this.numberState = 'exponentSign'
+    else if (b === 46 || b === 43 || b === 45 || b === 69 || b === 101)
+      throw new TokenizationError('Invalid number', this.pos - 1)
+    else return false
+    return true
+  }
+
+  private endNumber() {
+    const state = this.numberState
+    if (state === 'sign' || state === 'point' || state === 'exponent' || state === 'exponentSign')
+      throw new TokenizationError('Incomplete number', this.pos)
+    return this.emit(TokenType.NUMBER, this.keep ? this.parseNumber() : undefined)
+  }
+
+  private parseNumber(): number {
+    // All positive integers up to 15 digits fit in the safe range.
+    if (
+      this.length <= 15 &&
+      this.buffer[0] !== 45 &&
+      (this.numberState === 'zero' || this.numberState === 'integer')
+    ) {
+      let result = 0
+      for (let i = 0; i < this.length; i++) result = result * 10 + (this.buffer[i] - 48)
+      return result
+    }
+    return Number(this.decoder.decode(this.buffer.subarray(0, this.length)))
   }
 }

@@ -32,9 +32,7 @@ export class FanOutLimitError extends Error {
 
 export class FanOutGuard {
   private limits: Required<FanOutLimits>
-  private currentDepth = 0
-  private currentArraySize = 0
-  private currentObjectKeys = 0
+  private counts: number[] = []
 
   constructor(limits?: FanOutLimits) {
     this.limits = {
@@ -45,56 +43,42 @@ export class FanOutGuard {
     }
   }
 
-  enterStructure(isArray: boolean): void {
-    this.currentDepth++
+  reset() {
+    this.counts = []
+  }
 
-    if (this.currentDepth > this.limits.maxDepth) {
+  enterStructure(_isArray: boolean) {
+    const depth = this.counts.length + 1
+    if (depth > this.limits.maxDepth)
       throw new FanOutLimitError(
-        `Fan-out limit exceeded: depth ${this.currentDepth} > ${this.limits.maxDepth}`,
+        'Fan-out limit exceeded: depth ' + depth + ' > ' + this.limits.maxDepth,
         'ERR_Strime_FANOUT_DEPTH',
         this.limits.maxDepth,
-        this.currentDepth
+        depth
       )
-    }
-
-    if (isArray) {
-      this.currentArraySize = 0
-    } else {
-      this.currentObjectKeys = 0
-    }
+    this.counts.push(0)
   }
 
-  exitStructure(): void {
-    this.currentDepth--
+  exitStructure() {
+    this.counts.pop()
   }
 
-  recordArrayElement(): void {
-    this.currentArraySize++
-
-    if (this.currentArraySize > this.limits.maxArraySize) {
-      if (this.limits.earlyExit) {
-        throw new FanOutLimitError(
-          `Fan-out limit exceeded: array size ${this.currentArraySize} > ${this.limits.maxArraySize}`,
-          'ERR_Strime_FANOUT_ARRAY_SIZE',
-          this.limits.maxArraySize,
-          this.currentArraySize
-        )
-      }
-    }
+  recordArrayElement() {
+    this.record('array size', 'ERR_Strime_FANOUT_ARRAY_SIZE', this.limits.maxArraySize)
   }
 
-  recordObjectKey(): void {
-    this.currentObjectKeys++
+  recordObjectKey() {
+    this.record('object keys', 'ERR_Strime_FANOUT_OBJECT_KEYS', this.limits.maxObjectKeys)
+  }
 
-    if (this.currentObjectKeys > this.limits.maxObjectKeys) {
-      if (this.limits.earlyExit) {
-        throw new FanOutLimitError(
-          `Fan-out limit exceeded: object keys ${this.currentObjectKeys} > ${this.limits.maxObjectKeys}`,
-          'ERR_Strime_FANOUT_OBJECT_KEYS',
-          this.limits.maxObjectKeys,
-          this.currentObjectKeys
-        )
-      }
-    }
+  private record(label: string, code: string, limit: number) {
+    const count = ++this.counts[this.counts.length - 1]
+    if (count > limit && this.limits.earlyExit)
+      throw new FanOutLimitError(
+        'Fan-out limit exceeded: ' + label + ' ' + count + ' > ' + limit,
+        code,
+        limit,
+        count
+      )
   }
 }

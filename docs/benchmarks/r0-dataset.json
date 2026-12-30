@@ -1,0 +1,80 @@
+{
+  "meta": {
+    "date": "2026-12-30T17:36:49.952Z",
+    "node": "v26.15.1",
+    "v8": "14.6.202.34-node.59",
+    "os": "win32 10.0.19045",
+    "arch": "x64",
+    "cpu": "AMD Ryzen 7 3700X 8-Core Processor",
+    "threads": 16,
+    "ramMiB": 32680,
+    "buildSHA256": "dfb705b710cd20b17f36d2c443a72a3a0ffacb298b8fd97d1a0a44b56cb9a490",
+    "warmups": 1,
+    "runs": 3
+  },
+  "results": [
+    {
+      "name": "dataset-transactions",
+      "bytes": 1073741771,
+      "records": 15747,
+      "sha256": "750533e184d8f7e52b8657f65ad0cbc0cf95032a4d45fe5991fe003c17c41622",
+      "repetitions": 1,
+      "ms": 7016.259,
+      "madMs": 145.36659999999938,
+      "MBps": 153.03622215200437,
+      "recordsPerSecond": 2244.358425194965,
+      "processPeakMiB": 1115.79296875,
+      "allocatedMiB": 133.45481872558594,
+      "gcMs": 5.633599989116192,
+      "samples": [
+        {
+          "ms": 7016.259,
+          "allocatedMiB": 134.5848388671875,
+          "gcMs": 5.633599989116192
+        },
+        {
+          "ms": 6870.892400000001,
+          "allocatedMiB": 133.45481872558594,
+          "gcMs": 4.956199996173382
+        },
+        {
+          "ms": 7370.7449000000015,
+          "allocatedMiB": 131.94058227539062,
+          "gcMs": 6.456699997186661
+        }
+      ]
+    },
+    {
+      "name": "dataset-logs",
+      "bytes": 1073741771,
+      "records": 591519,
+      "sha256": "750533e184d8f7e52b8657f65ad0cbc0cf95032a4d45fe5991fe003c17c41622",
+      "repetitions": 1,
+      "ms": 8344.9708,
+      "madMs": 16.95390000000043,
+      "MBps": 128.6693263204708,
+      "recordsPerSecond": 70883.29176658114,
+      "processPeakMiB": 1288.703125,
+      "allocatedMiB": 269.6565475463867,
+      "gcMs": 47.02690000087023,
+      "samples": [
+        {
+          "ms": 8344.9708,
+          "allocatedMiB": 270.58758544921875,
+          "gcMs": 52.12879999354482
+        },
+        {
+          "ms": 7981.4971000000005,
+          "allocatedMiB": 269.6565475463867,
+          "gcMs": 47.02690000087023
+        },
+        {
+          "ms": 8361.9247,
+          "allocatedMiB": 267.3446731567383,
+          "gcMs": 46.43000000342727
+        }
+      ]
+    }
+  ],
+  "checks": []
+}

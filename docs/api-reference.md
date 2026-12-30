@@ -6,7 +6,7 @@ This document provides the complete public API surface of Strime. All signatures
 
 ### `query<T>(source, schema, options?): Promise<T>`
 
-One-shot query execution. Parses the schema, processes the source, and returns the projected result.
+One-shot query execution. By default the promise resolves to the projection. With `metadata: true` it resolves to `ProjectionResult<T>`. With `collectResults: false` it resolves to `undefined` in either mode.
 
 ```ts
 import { query } from '@laphilosophia/strime'
@@ -36,7 +36,7 @@ const result = await instance.read('{ id }')
 - `source`: `string | Uint8Array | object | ReadableStream<Uint8Array>`
 - `options`: `StrimeOptions` (optional)
 
-**Returns:** `{ read<T>(schema: string): Promise<T> }`
+The instance's `read<T>(schema)` follows the same result rules as `query<T>()`.
 
 ### `subscribe(stream, schema, options): StrimeSubscription`
 
@@ -66,6 +66,10 @@ sub.unsubscribe() // Cancel
 
 ```ts
 interface StrimeOptions {
+  metadata?: boolean
+  allowPartial?: boolean
+  collectResults?: boolean
+  fanOutLimits?: { maxDepth?: number; maxArraySize?: number; maxObjectKeys?: number }
   mode?: 'streaming' | 'indexed'
   debug?: boolean
   signal?: AbortSignal
@@ -74,17 +78,86 @@ interface StrimeOptions {
     maxBytes?: number
     maxDurationMs?: number
   }
-  onMatch?: (data: any) => void
+  onMatch?: (data: any, metadata?: RecordMetadata) => void
   sink?: OutputSink
   emitMode?: 'object' | 'raw'
 }
 ```
 
+Reads require a complete JSON document by default. NDJSON always requires a complete document per nonempty line.
+
+With `allowPartial: true`, premature EOF inside a container returns the available root projection. A closed array item can appear in this snapshot before its delimiter arrives. The match budget applies to that item. By default it does not trigger a callback or increment `matchedCount`.
+
+Experimental structural recovery also accepts `!` around object values and a missing colon before a non-string value. A string after a key could be the next key, so that case fails. Invalid literals, malformed numbers such as `12e}`, bad escapes and invalid UTF-8 still fail during scanning.
+
+Structurally recovered records count against the budget and appear in the collected result. By default only intact records reach callbacks. Enable metadata to receive the recovery status with each record.
+
+An object or scalar root counts as one match at EOF. Each root array element counts once when its delimiter arrives. Earlier completed elements can reach the sink before a later error. `maxMatches` counts these records. In raw mode only `onRawMatch` receives the original record bytes, including unselected fields.
+
+`collectResults: false` returns `undefined` and avoids retaining the root array. Subscriptions use this behavior. The runtime waits for asynchronous writes in order. `mode: 'indexed'` currently performs a complete scan on every read.
+
+JSON numbers use JavaScript `number` semantics, including rounding outside the safe integer range. Preserve identifiers and exact decimal amounts as JSON strings at the source when precision matters.
+
+### Record metadata and telemetry
+
+```ts
+const result = await query<Array<{ id: number }>>(
+  '[{"id":1},{"id" 2},{"id":3}',
+  '{ id }',
+  { metadata: true, allowPartial: true }
+)
+// result.data contains all three projected objects
+// result.metadata.documentComplete is false
+// result.metadata.records.map(r => r.status) yields ['complete', 'recovered', 'partial']
+```
+
+Metadata alone keeps strict parsing. With both options on, **callbacks also receive
+recovered and partial data**. Check the status before writing to downstream systems.
+Raw callbacks receive the original bytes, which may be invalid JSON.
+
+- `complete` indicates that the parser accepted the record without recovery.
+- `recovered` indicates structural recovery anywhere in the record, including ignored fields.
+- `partial` indicates an EOF snapshot of a root object or a closed array item awaiting its delimiter. An unfinished item inside a root array is omitted. EOF takes precedence over structural recovery.
+
+The records array has one entry per root array item or one for a standalone value.
+`index` starts at zero. `source.byteStart` is inclusive and `source.byteEnd` exclusive.
+Offsets refer to the input document's UTF-8 bytes, including any leading bytes before
+the record. For JS objects the source is the encoded JSON serialization. String
+indices cannot be used as byte offsets. The first 16 issues per record include
+`code` and `position`. `omittedIssues` counts additional issues. `MISSING_COLON`
+points to the following value, `IGNORED_SEPARATOR` to each ignored byte and
+`UNEXPECTED_EOF` to the document length.
+
+```ts
+await query(stream, '{ id }', {
+  metadata: true, allowPartial: true, collectResults: false,
+  sink: {
+    onMatch(row, meta) {
+      if (meta?.status === 'complete') return store(row)
+      return review(row, meta)
+    },
+    onStats(stats) {
+      console.log(stats.quality, stats.documentComplete)
+    }
+  }
+})
+```
+
+With metadata enabled, each delivered snapshot counts against `maxMatches`.
+`stats.quality` holds the three status counts, which sum to `matchedCount`.
+`documentComplete` reports root closure, even when recovery was needed. A truncated
+array can have only complete records. Engine reset restarts offsets and indices,
+while counters and budgets span documents. Collection retains one metadata entry
+per record. Streaming with collection disabled retains no history of delivered
+records in the tracker. NDJSON adapters use their own line/error APIs.
+
 ### `SubscriptionOptions`
 
 ```ts
 interface SubscriptionOptions {
-  onMatch: (data: any) => void
+  metadata?: boolean
+  allowPartial?: boolean
+  onMatch: (data: any, metadata?: RecordMetadata) => void
   onComplete?: () => void
   onError?: (err: Error) => void
   debug?: boolean
@@ -128,12 +201,12 @@ interface NDJSONErrorInfo {
 
 ### `ndjsonParallel(stream, schema, options?): AsyncGenerator`
 
-Parallel NDJSON processing using worker threads.
+Set `parallel: true` to enable workers. Serial and parallel reads return one result per nonempty line, including array roots. Raw mode returns the full line without LF. The default ordering is `preserve`.
 
 ```ts
 import { ndjsonParallel } from '@laphilosophia/strime'
 
-for await (const row of ndjsonParallel(stream, '{ id }', { workers: 4 })) {
+for await (const row of ndjsonParallel(stream, '{ id }', { parallel: true, workers: 4 })) {
   // Process row
 }
 ```
@@ -154,14 +227,15 @@ const engine = new Engine(schema, options)
 // Standard execution
 const result = engine.execute(buffer)
 
-// Chunked execution (6.5x faster on skip-heavy workloads)
-const result = engine.executeChunked(buffer) // 64KB default
-const result = engine.executeChunked(buffer, 32768) // Custom chunk size
+// Run each example on a fresh or reset engine.
+engine.reset()
+const chunked = engine.executeChunked(buffer) // 64KB default
 
 // Streaming (manual chunk processing)
+engine.reset()
 engine.processChunk(chunk1)
 engine.processChunk(chunk2)
-const result = engine.getResult()
+const streamed = engine.getResult()
 
 // Recycle for next document
 engine.reset()
@@ -172,9 +246,9 @@ engine.reset()
 - `execute(buffer)`: Single-buffer execution
 - `executeChunked(buffer, chunkSize?)`: Chunked execution for large buffers (default: 64KB)
 - `processChunk(chunk)`: Process a single chunk (streaming mode)
-- `getResult()`: Retrieve the parsed result
+- `getResult()`: Signal EOF, validate and retrieve the result
 - `getStats()`: Retrieve performance telemetry
-- `reset()`: Clear state for reuse
+- `reset()`: Clear document state for reuse. Budgets and statistics remain cumulative
 
 ### `Tokenizer`
 
@@ -183,12 +257,15 @@ import { Tokenizer } from '@laphilosophia/strime'
 
 const tokenizer = new Tokenizer()
 
-// Callback mode (zero allocation)
+// Callback mode (reused token)
 tokenizer.processChunk(chunk, (token) => {
   console.log(token.type, token.value)
 })
 
+tokenizer.finish(console.log) // Flush a trailing number and validate token completion
+
 // Iterator mode
+tokenizer.reset()
 for (const token of tokenizer.tokenize(chunk)) {
   console.log(token.type, token.value)
 }
@@ -213,10 +290,12 @@ Output sink with optional compression.
 import { createCompressionSink } from '@laphilosophia/strime'
 
 const sink = createCompressionSink({
-  onChunk: (chunk) => stream.write(chunk),
-  compression: 'gzip',
+  output: stream,
+  algorithm: 'gzip',
 })
 ```
+
+Use the sink with `emitMode: 'raw'`. Gzip supports independent members. Brotli uses a single encoder for all records. Call `onDrain` when driving the sink manually to finish the stream and release workers. The runtime handles this automatically.
 
 ## Error Classes
 

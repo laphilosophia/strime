@@ -5,5 +5,7 @@ dist
 coverage
 data
 ROADMAP.md
+/REFACTOR-ROADMAP.md
+/docs/TECHNICAL-DEBT.md
 .npmrc
 .env

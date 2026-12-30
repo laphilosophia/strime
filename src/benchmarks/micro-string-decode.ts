@@ -119,7 +119,7 @@ function runBenchmarks() {
   console.log('Relative Performance (lower is better):')
   console.log()
   console.log(
-    'Size'.padEnd(20) + 'Concat'.padEnd(15) + 'Apply'.padEnd(15) + 'Decoder'.padEnd(15) + 'Winner'
+    `${'Size'.padEnd(20) + 'Concat'.padEnd(15) + 'Apply'.padEnd(15) + 'Decoder'.padEnd(15)}Winner`
   )
   console.log('-'.repeat(80))
 
@@ -154,7 +154,7 @@ function runBenchmarks() {
   let decoderWinThreshold = 0
 
   for (const result of results) {
-    const size = parseInt(/\d+/.exec(result.testCase)?.[0] || '0')
+    const size = parseInt(/\d+/.exec(result.testCase)?.[0] || '0', 10)
     if (result.apply < result.concat && applyWinThreshold === 0) {
       applyWinThreshold = size
     }
@@ -175,3 +175,5 @@ function runBenchmarks() {
 // Run
 warmup()
 runBenchmarks()
+
+export {}

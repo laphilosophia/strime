@@ -1,3 +1,24 @@
+export type RecordStatus = 'complete' | 'recovered' | 'partial'
+
+export interface RecordIssue {
+  code: 'MISSING_COLON' | 'IGNORED_SEPARATOR' | 'UNEXPECTED_EOF'
+  position: number
+}
+
+export interface RecordMetadata {
+  index: number
+  /** Zero-based UTF-8 byte offsets within this document, end exclusive. */
+  source: { byteStart: number; byteEnd: number }
+  status: RecordStatus
+  issues?: RecordIssue[]
+  omittedIssues?: number
+}
+
+export interface ProjectionResult<T> {
+  data: T
+  metadata: { documentComplete: boolean; records: RecordMetadata[] }
+}
+
 /**
  * Performance metrics for a Strime execution.
  */
@@ -7,6 +28,8 @@ export interface StrimeStats {
   durationMs: number
   throughputMbps: number
   skipRatio: number
+  quality?: Record<RecordStatus, number>
+  documentComplete?: boolean
 }
 
 /**
@@ -21,13 +44,13 @@ export interface OutputSink {
    * Called when a new projected object/value is ready.
    * May return a Promise for async processing (e.g., writing to disk).
    */
-  onMatch?(data: any): void | Promise<void>
+  onMatch?(data: any, metadata?: RecordMetadata): void | Promise<void>
 
   /**
    * Called when raw source bytes for a match are requested (emitRaw mode).
    * May return a Promise for async processing (e.g., compression).
    */
-  onRawMatch?(chunk: Uint8Array): void | Promise<void>
+  onRawMatch?(chunk: Uint8Array, metadata?: RecordMetadata): void | Promise<void>
 
   /**
    * Called periodically or at completion with performance metrics.
@@ -42,4 +65,6 @@ export interface OutputSink {
    * Core engine does NOT call this - it's a runtime-layer concern.
    */
   onDrain?(): Promise<void>
+  /** Release resources if the input or output fails before drain. */
+  onAbort?(): Promise<void>
 }

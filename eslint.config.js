@@ -10,7 +10,7 @@ export default tseslint.config(
   {
     languageOptions: {
       parserOptions: {
-        projectService: true,
+        projectService: { allowDefaultProject: ['src/workers/bootstrap.mjs'] },
         tsconfigRootDir: import.meta.dirname,
       },
     },

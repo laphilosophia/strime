@@ -40,7 +40,7 @@ async function verifyPartialSafety() {
       results.push(result)
     }
   } catch (e) {
-    if (e instanceof AbortError || e.name === 'AbortError') {
+    if (e instanceof AbortError) {
       console.log(`Caught Abort after ${results.length} items.`)
     } else {
       console.error('Unexpected error during abort:', e)

@@ -2,20 +2,18 @@ import { Writable } from 'node:stream'
 import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { createCompressionSink } from '../sinks/compression-sink'
+import { query } from '../runtime/index'
 
-/**
- * Compression Sink Tests
- *
- * Note: Compression workers require compiled .js files in production.
- * These tests are skipped in CI because workers aren't built during test runs.
- * Run after `npm run build` to validate compression functionality locally.
- */
-
-// Skip in CI - workers require built .js files
-const isCI = process.env.CI === 'true'
-const describeWithWorkers = isCI ? describe.skip : describe
-
-describeWithWorkers('Compression Sink', () => {
+describe('Compression Sink', () => {
+  it.each([
+    ['{ bad }', '{"bad":12e}'],
+    ['{ id } extra', '{}'],
+  ])('unlocks output on failure with %s', async (schema, input) => {
+    const output = new WritableStream<Uint8Array>()
+    const sink = createCompressionSink({ algorithm: 'gzip', output })
+    await expect(query(input, schema, { sink, emitMode: 'raw' })).rejects.toThrow()
+    expect(output.locked).toBe(false)
+  })
   // Helper to create in-memory writable stream
   function createMemoryStream(): { stream: Writable; getBuffer: () => Buffer } {
     const chunks: Buffer[] = []
@@ -109,6 +107,19 @@ describeWithWorkers('Compression Sink', () => {
       expect(decompressed.toString()).toBe(testData.toString())
     })
   })
+
+  it.each(['gzip', 'brotli'] as const)(
+    'round-trips concurrent %s records in input order',
+    async (algorithm) => {
+      const { stream, getBuffer } = createMemoryStream()
+      const sink = createCompressionSink({ algorithm, workers: 2, output: stream })
+      const chunks = [Buffer.from('ab'.repeat(32000)), Buffer.from('ü'), Buffer.from('end')]
+      await Promise.all(chunks.map((chunk) => sink.onRawMatch!(chunk)))
+      await sink.onDrain!()
+      const decode = algorithm === 'gzip' ? gunzipSync : brotliDecompressSync
+      expect(decode(getBuffer()).equals(Buffer.concat(chunks))).toBe(true)
+    }
+  )
 
   describe('Stats Tracking', () => {
     it('should track compression stats', async () => {

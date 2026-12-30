@@ -62,7 +62,7 @@ async function testMassiveStreaming(rowCount: number) {
           data: 'X'.repeat(100),
           meta: { index: enqueued, type: 'telemetry' },
         }
-        const chunk = new TextEncoder().encode(JSON.stringify(item) + '\n')
+        const chunk = new TextEncoder().encode(`${JSON.stringify(item)}\n`)
         controller.enqueue(chunk)
       }
       if (enqueued >= rowCount) {
@@ -131,7 +131,7 @@ async function testRandomCorruption(rowCount: number) {
 
   try {
     for await (const match of ndjsonStream(stream, schema)) {
-      if (match?.ok) matches++
+      if (match && typeof match === 'object' && 'ok' in match && match.ok) matches++
     }
   } catch (err: any) {
     aborts++

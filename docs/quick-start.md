@@ -46,8 +46,9 @@ Process large files without loading into memory:
 ```ts
 import { ndjsonStream } from '@laphilosophia/strime'
 import { createReadStream } from 'fs'
+import { Readable } from 'node:stream'
 
-const stream = createReadStream('logs.ndjson')
+const stream = Readable.toWeb(createReadStream('logs.ndjson'))
 
 for await (const row of ndjsonStream(stream, '{ timestamp, level, message }')) {
   console.log(row)
@@ -96,7 +97,7 @@ const instance = build(buffer, { mode: 'indexed' })
 
 const ids = await instance.read('{ id }')
 const names = await instance.read('{ name }')
-// Second query benefits from index
+// Repeated reads currently perform a full scan
 ```
 
 ## Directives

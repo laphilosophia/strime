@@ -1,6 +1,6 @@
 # Strime Documentation
 
-Strime is a streaming JSON projection engine. It extracts fields from JSON documents without parsing the entire structure, enabling constant-memory processing of arbitrarily large files.
+Strime is a streaming JSON projection engine. It validates JSON incrementally and builds the selected output. Memory also depends on token size, retained results and any raw records being captured.
 
 ## Getting Started
 
@@ -19,4 +19,5 @@ Strime is a streaming JSON projection engine. It extracts fields from JSON docum
 
 - [API Reference](api-reference.md) — Complete API documentation
 - [Error Handling](error-handling.md) — Error types and recovery patterns
-- [Performance](performance.md) — Benchmarks and complexity guarantees
+- [Performance](performance.md) — Running the benchmark suite and interpreting results
+- [Benchmark results](benchmarks/2026-12-30.md) — Tokenizer comparison and remaining bottlenecks

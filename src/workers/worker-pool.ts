@@ -1,146 +1,109 @@
-/**
- * Worker Pool - Manages bounded worker threads
- * Uses Node.js worker_threads for Node.js environments
- */
-
-import { existsSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import { TokenizationError } from '../core/errors'
 
 export interface WorkerPoolOptions {
   size: number
-  scriptPath: string
+  scriptPath: 'compression-worker' | 'ndjson-worker'
+}
+
+interface Task {
+  data: unknown
+  resolve: (value: any) => void
+  reject: (error: Error) => void
 }
 
 export class WorkerPool {
   private workers: Worker[] = []
-  private availableWorkers: Worker[] = []
-  private pendingTasks: {
-    data: any
-    resolve: (value: any) => void
-    reject: (error: Error) => void
-  }[] = []
+  private available: Worker[] = []
+  private running = new Map<Worker, Task>()
+  private queued: Task[] = []
+  private failure?: Error
+  private closing?: Promise<void>
 
-  constructor(private options: WorkerPoolOptions) {
-    // Resolve worker path based on environment
-    const workerUrl = this.resolveWorkerPath(options.scriptPath)
-
-    // Create workers
-    for (let i = 0; i < options.size; i++) {
-      const worker = new Worker(workerUrl)
-      this.workers.push(worker)
-      this.availableWorkers.push(worker)
-    }
-  }
-
-  /**
-   * Resolve worker path for both dev (.ts) and production (.js) environments
-   */
-  private resolveWorkerPath(scriptPath: string): URL | string {
-    const currentDir = dirname(fileURLToPath(import.meta.url))
-
-    // Try .js version first (production/CI)
-    const jsPath = resolve(currentDir, scriptPath.replace(/\.ts$/, '.js'))
-    if (existsSync(jsPath)) {
-      return jsPath
-    }
-
-    // Fall back to .ts with tsx (development with vitest)
-    // This works when vitest runs the tests
-    return new URL(scriptPath, import.meta.url)
-  }
-
-  async execute<T = any>(data: any): Promise<T> {
-    return new Promise((resolve, reject) => {
-      const worker = this.availableWorkers.pop()
-
-      if (worker) {
-        // Worker available - execute immediately
-        this.runTask(worker, data, resolve, reject)
-      } else {
-        // No workers available - queue task
-        this.pendingTasks.push({ data, resolve, reject })
+  constructor({ size, scriptPath }: WorkerPoolOptions) {
+    if (!Number.isSafeInteger(size) || size < 1)
+      throw new RangeError('workers must be a positive integer')
+    const source = import.meta.url.endsWith('.ts')
+    try {
+      for (let i = 0; i < size; i++) {
+        const worker = source
+          ? new Worker(new URL('./bootstrap.mjs', import.meta.url), {
+              workerData: './' + scriptPath + '.ts',
+            })
+          : new Worker(new URL('./workers/' + scriptPath + '.js', import.meta.url))
+        this.workers.push(worker)
+        this.available.push(worker)
+        worker.on('message', (response) => {
+          const task = this.running.get(worker)
+          if (!task) return
+          this.running.delete(worker)
+          if (response.error !== undefined) {
+            const error =
+              response.code === 'TOKENIZATION_ERROR'
+                ? new TokenizationError(response.error, response.position)
+                : new Error(response.error)
+            if (error instanceof TokenizationError) error.line = response.lineNumber
+            task.reject(error)
+          } else task.resolve(response)
+          this.available.push(worker)
+          this.dispatch()
+        })
+        worker.on(
+          'error',
+          (error) => void this.terminate(error instanceof Error ? error : new Error(String(error)))
+        )
+        worker.on('exit', (code) => {
+          if (!this.failure) void this.terminate(new Error('Unexpected worker exit: ' + code))
+        })
       }
+    } catch (error) {
+      void this.terminate()
+      throw error
+    }
+  }
+
+  execute<T = unknown>(data: unknown): Promise<T> {
+    return new Promise((resolve, reject) => {
+      if (this.failure) {
+        reject(this.failure)
+        return
+      }
+      this.queued.push({ data, resolve, reject })
+      this.dispatch()
     })
   }
 
-  private runTask(
-    worker: Worker,
-    data: any,
-    resolve: (value: any) => void,
-    reject: (error: Error) => void
-  ) {
-    const onMessage = (result: any) => {
-      worker.off('message', onMessage)
-      worker.off('error', onError)
-
-      // Return worker to pool
-      this.returnWorker(worker)
-
-      // Resolve with result
-      if (result.error) {
-        reject(new Error(result.error))
-      } else {
-        resolve(result)
+  private dispatch() {
+    while (this.available.length && this.queued.length) {
+      const worker = this.available.pop()!
+      const task = this.queued.shift()!
+      this.running.set(worker, task)
+      try {
+        worker.postMessage(task.data)
+      } catch (error) {
+        this.running.delete(worker)
+        this.available.push(worker)
+        task.reject(error as Error)
       }
     }
-
-    const onError = (error: Error) => {
-      worker.off('message', onMessage)
-      worker.off('error', onError)
-
-      // Return worker to pool
-      this.returnWorker(worker)
-
-      reject(error)
-    }
-
-    worker.on('message', onMessage)
-    worker.on('error', onError)
-    worker.postMessage(data)
   }
 
-  private returnWorker(worker: Worker) {
-    // Check if there are pending tasks
-    const pending = this.pendingTasks.shift()
-
-    if (pending) {
-      // Execute pending task
-      this.runTask(worker, pending.data, pending.resolve, pending.reject)
-    } else {
-      // Return to available pool
-      this.availableWorkers.push(worker)
-    }
+  terminate(error = new Error('Worker pool terminated')): Promise<void> {
+    if (this.closing) return this.closing
+    this.failure = error
+    for (const task of this.queued) task.reject(error)
+    for (const task of this.running.values()) task.reject(error)
+    this.queued = []
+    this.running.clear()
+    this.available = []
+    this.closing = Promise.all(this.workers.map((worker) => worker.terminate())).then(() => {})
+    return this.closing
   }
 
-  async terminate() {
-    // Wait for all pending tasks
-    await Promise.all(
-      this.pendingTasks.map(
-        (task) =>
-          new Promise((resolve) => {
-            task.reject(new Error('Worker pool terminated'))
-            resolve(undefined)
-          })
-      )
-    )
-
-    // Terminate all workers
-    for (const worker of this.workers) {
-      await worker.terminate()
-    }
-
-    this.workers = []
-    this.availableWorkers = []
-    this.pendingTasks = []
+  get queueSize() {
+    return this.queued.length
   }
-
-  get queueSize(): number {
-    return this.pendingTasks.length
-  }
-
-  get activeWorkers(): number {
-    return this.options.size - this.availableWorkers.length
+  get activeWorkers() {
+    return this.running.size
   }
 }

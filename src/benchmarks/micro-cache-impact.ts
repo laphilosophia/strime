@@ -173,3 +173,5 @@ function runBenchmarks() {
 
 warmup()
 runBenchmarks()
+
+export {}

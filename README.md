@@ -1,33 +1,20 @@
 # Strime
 
-A streaming JSON projection engine. Selects and extracts fields from JSON without parsing the entire structure.
+A streaming JSON projection engine. Selects and extracts fields from JSON without building a full object tree.
 
 [![NPM Download](https://img.shields.io/badge/npm-strime-red.svg)](https://www.npmjs.com/package/@laphilosophia/strime)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache2.0-blue.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-52%2F52-brightgreen.svg)](src/__tests__)
+[Tests](src/__tests__)
 
 ---
 
 ## Why Strime
 
-Most JSON parsers convert the entire input to objects before you can query it. Strime inverts this: it filters during traversal, touching only the bytes you need. The result is constant memory usage regardless of file size—a 10GB file uses the same baseline memory as a 10KB file.
-
-This isn't a marginal improvement. On high-volume workloads, Strime processes JSON at throughputs typically reserved for native implementations.
-
----
+Strime validates JSON as it reads the input and only materializes selected values. The parser tracks nesting depth and the largest decoded token. A normal query also retains its projected result. Use `subscribe` or `collectResults: false` with a sink to process a root array one record at a time.
 
 ## Performance
 
-| Metric                   | Result         | Guarantee      |
-| ------------------------ | -------------- | -------------- |
-| Throughput (1GB)         | 809-939 Mbps   | O(N) time      |
-| Skip-heavy (chunked)     | **4,408 Mbps** | 6.5x faster    |
-| Memory                   | Constant       | O(D) space     |
-| 1M NDJSON rows           | ~4.2s          | 220k+ rows/s   |
-| Deep nesting (1k levels) | < 1ms          | Stack-safe     |
-| Large strings (50MB)     | 1.6 Gbps       | No degradation |
-
-_Validated on 1GB+ files. See [Performance Contract](docs/performance.md) for methodology._
+Both streaming and indexed reads currently scan the complete input. Run `npm run bench` for projection and streaming benchmarks or `npm run bench:full` to include large inputs. See the [benchmark results](docs/benchmarks/2026-12-30.md) and [measurement method](docs/performance.md).
 
 ---
 
@@ -95,7 +82,7 @@ tail -f telemetry.log | strime --ndjson "{ lat, lon }"
 
 **Core**
 
-- Zero-allocation tokenizer with object recycling
+- Reusable callback tokens
 - String interning for repeated keys
 - Integer fast-path parsing
 - Binary line splitting for NDJSON
@@ -104,7 +91,7 @@ tail -f telemetry.log | strime --ndjson "{ lat, lon }"
 
 - Streaming and pull modes
 - Parallel NDJSON processing (`ndjsonParallel`)
-- Raw byte emission for zero-copy pipelines
+- Raw byte emission of complete records, including unselected fields
 - Compression sink (gzip/brotli)
 - Budget enforcement for DoS protection
 
@@ -120,20 +107,19 @@ tail -f telemetry.log | strime --ndjson "{ lat, lon }"
 
 ### Chunked Execution (Large Files)
 
-For maximum throughput on large single-buffer inputs:
+To process a buffer in fixed-size chunks:
 
 ```typescript
-import { Engine } from '@laphilosophia/strime'
-import { StrimeParser } from '@laphilosophia/strime'
+import { Engine, StrimeParser } from '@laphilosophia/strime'
 import { readFileSync } from 'fs'
 
 const buffer = readFileSync('large-file.json')
 const schema = new StrimeParser('{ id, name }').parse()
 const engine = new Engine(schema)
 
-// 6.5x faster on skip-heavy workloads
 const result = engine.executeChunked(buffer) // 64KB chunks (default)
-const result = engine.executeChunked(buffer, 32768) // Custom 32KB chunks
+engine.reset()
+const second = engine.executeChunked(buffer, 32768) // Custom 32KB chunks
 ```
 
 ### Low-Level Tokenizer
@@ -144,12 +130,13 @@ import { Tokenizer } from '@laphilosophia/strime'
 const tokenizer = new Tokenizer()
 const buffer = new TextEncoder().encode('{"key": "value"}')
 
-// Zero-allocation callback mode
+// Callback mode
 tokenizer.processChunk(buffer, (token) => {
   console.log(token.type, token.value)
 })
 
 // Iterator mode
+tokenizer.reset()
 for (const token of tokenizer.tokenize(buffer)) {
   console.log(token.type, token.value)
 }

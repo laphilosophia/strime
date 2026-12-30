@@ -1,3 +1,6 @@
+import { DirectiveRegistry } from './directives'
+import { ParseError } from './errors'
+
 export interface DirectiveInfo {
   name: string
   args: any
@@ -25,12 +28,17 @@ export class StrimeParser {
     if (!this.schema.startsWith('{')) {
       this.schema = `{ ${this.schema} }`
     }
-    return this.parseObject()
+    const map = this.parseObject()
+    this.skipWhitespace()
+    if (this.pos !== this.schema.length)
+      throw new ParseError('Unexpected trailing query text', this.pos)
+    return map
   }
 
   private parseObject(): SelectionMap {
-    const map: SelectionMap = {}
+    const map: SelectionMap = Object.create(null)
     this.consume('{')
+    if (this.peek() === '}') throw new ParseError('Expected field', this.pos)
 
     while (this.peek() !== '}' && this.pos < this.schema.length) {
       this.skipWhitespace()
@@ -81,7 +89,9 @@ export class StrimeParser {
       this.skipWhitespace()
       if (this.peek() === ',') {
         this.consume(',')
-      }
+        if (this.peek() === '}') throw new ParseError('Expected field', this.pos)
+      } else if (this.peek() !== '}')
+        throw new ParseError('Expected comma or closing brace', this.pos)
     }
 
     this.consume('}')
@@ -90,17 +100,24 @@ export class StrimeParser {
 
   private parseDirective(): DirectiveInfo {
     this.consume('@')
+    const start = this.pos
     const name = this.readIdentifier()
-    const args: any = {}
+    if (!DirectiveRegistry.has(name)) throw new ParseError('Unknown directive @' + name, start)
+    const args: Record<string, unknown> = Object.create(null)
 
     if (this.peek() === '(') {
       this.consume('(')
+      if (this.peek() === ')') throw new ParseError('Expected argument', this.pos)
       while (this.peek() !== ')' && this.pos < this.schema.length) {
         const argName = this.readIdentifier()
         this.consume(':')
         args[argName] = this.readArgumentValue()
         this.skipWhitespace()
-        if (this.peek() === ',') this.consume(',')
+        if (this.peek() === ',') {
+          this.consume(',')
+          if (this.peek() === ')') throw new ParseError('Expected argument', this.pos)
+        } else if (this.peek() !== ')')
+          throw new ParseError('Expected comma or closing parenthesis', this.pos)
       }
       this.consume(')')
     }
@@ -116,25 +133,30 @@ export class StrimeParser {
     }
     // Simple numeric/boolean argument parsing
     const start = this.pos
-    while (this.pos < this.schema.length && /[a-zA-Z0-9\._-]/.test(this.schema[this.pos])) {
+    while (this.pos < this.schema.length && /[a-zA-Z0-9._+-]/.test(this.schema[this.pos])) {
       this.pos++
     }
     const val = this.schema.substring(start, this.pos)
     if (val === 'true') return true
     if (val === 'false') return false
-    if (!isNaN(Number(val))) return Number(val)
-    return val
+    if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?$/.test(val)) return Number(val)
+    throw new ParseError('Invalid argument value', start)
   }
 
   private readString(): string {
-    this.consume('"')
-    const start = this.pos
-    while (this.pos < this.schema.length && this.schema[this.pos] !== '"') {
-      this.pos++
+    const start = this.pos++
+    while (this.pos < this.schema.length) {
+      const char = this.schema[this.pos++]
+      if (char === '\\') this.pos++
+      else if (char === '"') {
+        try {
+          return JSON.parse(this.schema.slice(start, this.pos))
+        } catch {
+          throw new ParseError('Invalid string argument', start)
+        }
+      }
     }
-    const str = this.schema.substring(start, this.pos)
-    this.consume('"')
-    return str
+    throw new ParseError('Unterminated string argument', start)
   }
 
   private readIdentifier(): string {
@@ -144,7 +166,7 @@ export class StrimeParser {
       this.pos++
     }
     const id = this.schema.substring(start, this.pos)
-    if (!id) throw new Error(`Expected identifier at ${this.pos}`)
+    if (!id) throw new ParseError(`Expected identifier at ${this.pos}`, this.pos)
     return id
   }
 
@@ -156,7 +178,10 @@ export class StrimeParser {
   private consume(char: string) {
     this.skipWhitespace()
     if (this.schema[this.pos] !== char) {
-      throw new Error(`Expected '${char}' at ${this.pos}, got '${this.schema[this.pos]}'`)
+      throw new ParseError(
+        `Expected '${char}' at ${this.pos}, got '${this.schema[this.pos]}'`,
+        this.pos
+      )
     }
     this.pos++
   }

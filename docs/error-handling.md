@@ -35,7 +35,7 @@ export class StrimeError extends Error {
 
 ### Fatal Errors
 
-These errors terminate processing immediately:
+These errors terminate processing immediately by default. For the limited structural exceptions and early EOF snapshots available with `allowPartial`, see the [API reference](api-reference.md#strimeoptions). NDJSON line validation stays strict.
 
 **Tokenization Errors**: Invalid JSON syntax such as unquoted keys, trailing commas, or malformed literals.
 

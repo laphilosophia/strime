@@ -1,21 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ndjsonParallel } from '../adapters/ndjson-parallel'
 
-/**
- * NDJSON Parallel Adapter Tests
- *
- * Note: Parallel mode tests are skipped in development because worker_threads
- * with TypeScript requires experimental loaders. Parallel mode is tested
- * post-build as integration tests with compiled .js files.
- *
- * To test parallel mode:
- * 1. npm run build
- * 2. Run integration tests against dist/
- */
-
-// Skip parallel tests in development (TypeScript source)
-const SKIP_PARALLEL_TESTS = true
-
 describe('NDJSON Parallel Adapter', () => {
   // Helper to create NDJSON stream
   function createNDJSONStream(lines: any[]): ReadableStream<Uint8Array> {
@@ -103,8 +88,7 @@ describe('NDJSON Parallel Adapter', () => {
     })
   })
 
-  // Parallel mode tests (post-build integration tests)
-  describe.skipIf(SKIP_PARALLEL_TESTS)('Parallel Mode (Post-Build Integration)', () => {
+  describe('Parallel Mode', () => {
     it('should process in parallel mode and match serial results', async () => {
       const data = Array.from({ length: 50 }, (_, i) => ({
         id: i,

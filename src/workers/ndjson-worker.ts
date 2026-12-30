@@ -1,86 +1,34 @@
-/**
- * NDJSON Worker - Processes single NDJSON lines in parallel
- *
- * Worker contract:
- * - Receives: { id, line, query }
- * - Returns: { id, result, error? }
- *
- * Worker does NOT:
- * - See the stream
- * - Know about backpressure
- * - Handle ordering
- */
-
 import { parentPort } from 'node:worker_threads'
+import { StrimeParser } from '../core/parser'
+import { Engine } from '../core/engine'
+import { StrimeError } from '../core/errors'
 
 interface WorkerMessage {
   id: number
   line: Uint8Array
   query: string
-  emitMode?: 'object' | 'raw'
+  lineNumber: number
+  emitMode: 'object' | 'raw'
 }
 
-interface WorkerResponse {
-  id: number
-  result?: any
-  raw?: Uint8Array
-  error?: string
-}
-
-// Worker message handler
-if (parentPort) {
-  parentPort.on('message', async (message: any) => {
-    try {
-      const { id, line, query, emitMode } = message
-
-      // Dynamically import to avoid bundling issues
-      const { StrimeParser } = await import('../core/parser.js')
-      const { Engine } = await import('../core/engine.js')
-
-      // Parse query
-      const parser = new StrimeParser(query)
-      const map = parser.parse()
-
-      // Process line
-      let result: any
-      let raw: Uint8Array | undefined
-
-      const engine = new Engine(map, {
-        emitMode,
-        sink:
-          emitMode === 'raw'
-            ? {
-                onRawMatch: (chunk) => {
-                  raw = chunk
-                },
-              }
-            : {
-                onMatch: (data) => {
-                  result = data
-                },
-              },
-      })
-
-      engine.execute(line)
-
-      // Send result back
-      const response = {
-        id,
-        result: emitMode === 'object' ? result : undefined,
-        raw: emitMode === 'raw' ? raw : undefined,
-      }
-
-      // For raw mode, transfer buffer ownership
-      if (raw && raw.buffer instanceof ArrayBuffer) {
-        parentPort!.postMessage(response, { transfer: [raw.buffer] })
-      } else {
-        parentPort!.postMessage(response)
-      }
-    } catch (error) {
-      parentPort!.postMessage({
-        id: message.id,
-        error: error instanceof Error ? error.message : String(error),
-      })
+let schema: string | undefined
+let engine: Engine | undefined
+parentPort?.on('message', ({ id, line, query, emitMode, lineNumber }: WorkerMessage) => {
+  try {
+    if (!engine || schema !== query) {
+      engine = new Engine(new StrimeParser(query).parse())
+      schema = query
     }
-  })
-}
+    engine.reset()
+    const result = engine.execute(line)
+    parentPort!.postMessage({ id, result: emitMode === 'raw' ? line : result })
+  } catch (error) {
+    parentPort!.postMessage({
+      id,
+      error: error instanceof Error ? error.message : String(error),
+      lineNumber,
+      code: error instanceof StrimeError ? error.code : undefined,
+      position: error instanceof StrimeError ? error.position : undefined,
+    })
+  }
+})

@@ -115,8 +115,10 @@ async function test2_worstCaseStrings() {
   const timesSkip: number[] = []
   for (let i = 0; i < 3; i++) {
     const start = performance.now()
-    await query(buffer, '{ id }') // metadata.description will be skipped
+    const result = await query(buffer, '{ id }') // metadata.description will be skipped
     const duration = performance.now() - start
+    if (result.id !== testData.id || Object.keys(result).length !== 1)
+      throw new Error('Unexpected projection')
     timesSkip.push(duration)
     console.log(`  Run ${i + 1}: ${(duration / 1000).toFixed(2)}s`)
   }
@@ -133,6 +135,7 @@ async function test2_worstCaseStrings() {
     const start = performance.now()
     const result = await query(buffer, '{ payload }') // Will materialize the 50MB string
     const duration = performance.now() - start
+    if (result.payload !== largeString) throw new Error('Large string content mismatch')
     timesSelect.push(duration)
     console.log(
       `  Run ${i + 1}: ${(duration / 1000).toFixed(2)}s (result: ${(

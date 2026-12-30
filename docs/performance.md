@@ -1,21 +1,8 @@
 # Strime Performance Contract
 
-This document establishes the computational guarantees of the Strime engine and presents validation data from controlled benchmarks. The claims made here are empirically grounded and bounded by the constraints described in [Capabilities](capabilities.md).
+## Current bounds
 
-## Complexity Guarantees
-
-Strime's execution model provides the following complexity bounds:
-
-**Time Complexity**
-
-- Streaming mode: O(N) where N is the byte count of the source. Each byte is visited at most once during a forward-only traversal.
-- Indexed mode: O(K + S) where K is the number of requested root-level keys and S is the aggregate size of selected subtrees. The index lookup is O(1) per key.
-
-**Memory Complexity**
-
-- O(D) where D is the maximum nesting depth of the JSON. Memory usage is independent of payload size—a 1GB file with depth 10 uses the same baseline memory as a 10KB file with the same structure.
-
-These bounds are structural consequences of the forward-only design, not optimizations layered on top of a general-purpose parser.
+For a fixed selection, both modes scan O(N) bytes. Parser state grows with nesting depth and the largest buffered key or selected token. The tokenizer reuses its high-water capacity. Retained results, raw record copies and NDJSON line buffers add to that cost. With `collectResults: false`, root array items can be released after delivery.
 
 ## Directive Execution Budget
 
@@ -27,93 +14,59 @@ Directives are constrained to prevent resource exhaustion from pathological inpu
 | `@formatNumber` | 20 decimal place cap        | Prevents precision explosion         |
 | All directives  | O(1) relative to node value | Preserves linear overall traversal   |
 
-## Benchmark Suite
+## Running the benchmarks
 
-Strime maintains a comprehensive benchmark suite to validate performance guarantees. These tests are executed against every release candidate.
+Use the [R0 reference](benchmarks/r0.md) for comparisons after the introduction
+of recovery metadata. Its reports include the core and stream suites and the
+two local 1 GiB projections.
 
-### Extreme Nesting Stress Test
+[December 2026 results and interpretation](benchmarks/2026-12-30.md) include the pre-optimization reference and the optimized build. The benchmark runs separately from unit tests. The npm entry points rebuild the package first.
 
-Tests stack safety with 1000-level deep JSON structures:
-
-```ts
-// src/benchmarks/battle_test.ts
-async function testExtremeNesting(depth: number) {
-  let json = '{"root":'
-  for (let i = 0; i < depth; i++) json += '{"node":'
-  json += '"target"'
-  for (let i = 0; i < depth; i++) json += '}'
-  json += '}'
-
-  const buffer = new TextEncoder().encode(json)
-  const map = new StrimeParser('{ root }').parse()
-  const engine = new Engine(map)
-
-  const start = performance.now()
-  const result = engine.execute(buffer)
-  const end = performance.now()
-  // Target: < 2ms for 1000 levels
-}
+```sh
+npm run bench
+npm run bench:parallel
+npm run bench:full
+npm run bench -- --case metadata-off,metadata-on,recovery-off,recovery-on --warmups 10 --runs 15 --out data/metadata.json
+npm run bench -- --suite local,dataset --warmups 1 --runs 3 --out data/local.json
 ```
 
-This test validates that the stack-based FSM handles arbitrary nesting without recursion-based stack overflow.
+The metadata cases stream 30,000 objects through the engine in 64 KiB chunks with
+collection disabled. The recovery pair uses the same projection with a missing colon
+in every tenth record and recovery enabled in both runs. Only metadata delivery is
+toggled. The enabled case delivers 3,000 additional callbacks. Per-run allocated
+bytes include temporary objects. They do not measure retained heap.
 
-### Million-Row Streaming Test
+| Suite | Workload |
+| --- | --- |
+| `core` | Numeric and text projections, escaped UTF-8, buffer vs chunk sizes, output modes and deep nesting |
+| `stream` | 20,000 ordered NDJSON rows through the stream adapter, serial fallback and two or four workers |
+| `stress` | Two 50 MiB strings, one million NDJSON rows and one 1,000,000,000-byte JSON array |
+| `local` | Optional `data/large-file.json` event array projected to ID, actor login and repository name |
+| `dataset` | Optional `data/data_1gb.json` jsongen file with one transaction or log object per line inside the corresponding arrays |
 
-Validates sustained throughput and memory stability over 1 million NDJSON rows:
+The default suites are `core,stream`. The full run adds `stress`, which needs memory for the 1 GB input buffer and process overhead. The two optional files are outside version control. Missing requested fixtures stop the run.
 
-```ts
-// src/benchmarks/battle_test.ts
-async function testMassiveStreaming(rowCount: number) {
-  const stream = new ReadableStream({
-    pull(controller) {
-      for (let i = 0; i < 1000 && enqueued < rowCount; i++, enqueued++) {
-        const item = {
-          id: enqueued,
-          timestamp: Date.now(),
-          data: 'X'.repeat(100),
-          meta: { index: enqueued, type: 'telemetry' },
-        }
-        controller.enqueue(new TextEncoder().encode(JSON.stringify(item) + '\n'))
-      }
-      if (enqueued >= rowCount) controller.close()
-    },
-  })
+For a focused comparison, use different output paths for the two builds. A negative time change means the second run took less time. The runner checks the case name, input SHA-256, record count and repetitions. It warns when runtime, hardware or sample counts differ.
 
-  for await (const match of ndjsonStream(stream, '{ id, meta { type } }')) {
-    processed++
-    // Memory logged every 250k rows to detect leaks
-  }
-  // Target: < 4.5s for 1M rows, memory stable
-}
+```sh
+npm run bench -- --case status-lazy,full-lazy,skip-64k --out data/before.json
+# After changing the implementation
+npm run bench -- --case status-lazy,full-lazy,skip-64k --baseline data/before.json --out data/after.json
 ```
 
-### Large File Throughput Test
+Use `node src/benchmarks/run.mjs --entry path/to/dist/index.js` to measure an existing build without rebuilding. The default output is `data/benchmark.json`. The CLI exits with an error on incorrect results. Thresholds are reported separately and do not set the process exit code.
 
-Measures raw throughput on 1GB+ payloads:
+### Method
 
-```ts
-// src/test/v3_simple_benchmark.ts
-async function simpleBenchmark() {
-  const buffer = readFileSync('data/1GB.json')
+- Run each case in a fresh Node process, sequentially. Check valid and malformed inputs before timing. Verify all warmups and measured outputs. The default is two warmups and seven samples. Report the median and median absolute deviation (MAD). The depth test averages 200 documents per sample.
+- Generate or read input bytes, parse the selection and construct expected results outside the timed interval. The string cases time the public `query` call including schema parsing. The native reference includes UTF-8 decoding, `JSON.parse` and a hand-written projection. For NDJSON, timing includes stream consumption, worker startup and shutdown, and record checks. The 1 GB array also validates each delivered record during timing.
+- Use decimal MB/s and projected records/s. JSON documents with a single root record count as one. For the optional dataset, count elements of the selected array. Both queries scan the entire file.
+- Request GC before each sample, outside the timer. Peak RSS covers the whole case process including fixtures, verification and workers. Allocation is the change in V8 `total_allocated_bytes` when available. GC time sums observed GC events starting inside the timing window. Both refer to the main isolate and exclude worker heaps. V8 heap allocation excludes external buffer storage and differs from retained memory.
+- The eager control overrides the internal materialization predicate on a fresh engine. It retains the same validation and selection rules and converts ignored scalars. This is a benchmark control only. The native and eager references use the same JSON number semantics as Strime.
 
-  // Warmup run
-  await query(buffer, '{ id }')
+## Historical benchmark results
 
-  // 3 measured runs
-  const times: number[] = []
-  for (let i = 0; i < 3; i++) {
-    const start = performance.now()
-    await query(buffer, '{ id }')
-    times.push(performance.now() - start)
-  }
-
-  const median = times.sort((a, b) => a - b)[1]
-  const throughput = (buffer.length * 8) / (median * 1000) // Mbps
-  // Target: > 800 Mbps sustained
-}
-```
-
-## Benchmark Results
+These measurements predate strict validation and the fix for silent token truncation. They do not establish current throughput or memory bounds.
 
 | Test                   | Target       | Measured       | Status |
 | ---------------------- | ------------ | -------------- | ------ |
@@ -138,11 +91,11 @@ async function simpleBenchmark() {
 | Skip 50MB strings   | 1514 Mbps  | baseline |
 | Select 50MB strings | 1665 Mbps  | 0.91x    |
 
-The 0.91x ratio demonstrates no pathological degradation on large values.
+The old timing test did not check the selected string for truncation.
 
 ### Chunked Execution (v3.2.2+)
 
-For skip-heavy workloads on large single-buffer inputs, `executeChunked()` enables byte-level skip optimization:
+Past versions used a separate skip scanner for large buffers.
 
 | Method                      | Throughput | vs Baseline |
 | --------------------------- | ---------- | ----------- |
@@ -150,9 +103,9 @@ For skip-heavy workloads on large single-buffer inputs, `executeChunked()` enabl
 | `executeChunked(64KB)`      | 4,365 Mbps | +553%       |
 | `executeChunked(32KB)`      | 4,408 Mbps | +560%       |
 
-**Mechanism**: Byte-level skip activates at chunk boundaries. When a structure is skipped, subsequent chunks bypass the tokenizer entirely, scanning only for bracket/quote characters in a tight loop.
+**Historical mechanism**: Byte-level skip activates at chunk boundaries. When a structure is skipped, subsequent chunks bypass the tokenizer entirely, scanning only for bracket/quote characters in a tight loop.
 
-**When to use**: Large files loaded entirely into memory where the query skips significant portions of the input.
+Current builds use the same validating tokenizer across chunk boundaries.
 
 ```ts
 const engine = new Engine(schema)
@@ -161,7 +114,7 @@ const result = engine.executeChunked(buffer, 64 * 1024) // 64KB chunks
 
 ## Regression Thresholds
 
-Every release must pass these thresholds:
+The project defines these release thresholds. Evaluate them on a stable host with the same fixtures. The release workflow checks correctness and does not run timing gates automatically.
 
 | Benchmark                | Threshold | Consequence of Failure |
 | ------------------------ | --------- | ---------------------- |
@@ -172,7 +125,7 @@ Every release must pass these thresholds:
 
 ## Interpretation Notes
 
-The throughput figures represent sustained rates on the specific hardware used for benchmarking (development workstation, Node.js LTS). Performance on different hardware, under memory pressure, or with different JSON structural characteristics may vary. The complexity bounds, however, are invariant—O(N) time and O(D) memory hold regardless of environment.
+The throughput figures represent sustained rates on the specific hardware used for benchmarking (development workstation, Node.js LTS). Performance on different hardware, under memory pressure, or with different JSON structural characteristics may vary.
 
 ---
 

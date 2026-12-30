@@ -2,6 +2,30 @@ import { describe, expect, it } from 'vitest'
 import { Tokenizer, TokenType } from '../core/tokenizer'
 
 describe('Tokenizer', () => {
+  it('verifies colliding short strings before reusing a cache entry', () => {
+    const strings = ['actor', 'amber', 'actor', 'actor', 'aüer', 'aüer', 'amber', '']
+    const tokens = new Tokenizer().tokenize(new TextEncoder().encode(JSON.stringify(strings)))
+    expect([...tokens].filter((t) => t.type === TokenType.STRING).map((t) => t.value)).toEqual(
+      strings
+    )
+  })
+
+  it('preserves budget checks and offsets across long ASCII runs', () => {
+    const value = 'a'.repeat(65534) + 'ü' + 'b'.repeat(32768) + String.fromCharCode(34, 10) + 'end'
+    const input = new TextEncoder().encode(JSON.stringify(value))
+    let checks = 0
+    const tokens: unknown[] = []
+    new Tokenizer().processChunk(
+      input,
+      (token) => tokens.push({ ...token }),
+      () => {
+        checks++
+      }
+    )
+    expect(checks).toBe(Math.ceil(input.length / 32768))
+    expect(tokens).toEqual([{ type: TokenType.STRING, start: 0, end: input.length, value }])
+  })
+
   it('should tokenize a simple object', () => {
     const json = '{"a": 1, "b": true}'
     const buffer = new TextEncoder().encode(json)

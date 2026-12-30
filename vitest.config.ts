@@ -5,10 +5,5 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     pool: 'threads',
-    poolOptions: {
-      threads: {
-        singleThread: false,
-      },
-    },
   },
 })

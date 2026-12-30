@@ -11,6 +11,35 @@ Below are several real-world use cases based on the engine's documented capabili
 
 This aligns perfectly with Strime's streaming/projection approach and NDJSON support.
 
+#### Reviewing a damaged incident log
+
+For a JSON array archived as UTF-8, keep the source bytes and their archive identifier.
+Use the byte range to inspect an event before relying on its projected fields.
+
+```ts
+await query(sourceBytes, '{ user: actor, action }', {
+  metadata: true,
+  allowPartial: true,
+  collectResults: false,
+  sink: {
+    async onMatch(row, meta) {
+      if (!meta || meta.status === 'complete') return
+      const { byteStart, byteEnd } = meta.source
+      await review(archiveId, row, meta, sourceBytes.subarray(byteStart, byteEnd))
+    },
+    onStats(stats) {
+      reportQuality(archiveId, stats.quality, stats.documentComplete)
+    }
+  }
+})
+```
+
+For a live stream, preserve the same input separately if later inspection is needed.
+Offsets identify bytes in the input supplied to Strime. They cannot locate bytes in a
+compressed archive after decompression. A record's status describes parser behavior.
+It cannot establish authenticity, detect prior tampering or prove individual fields
+were present before defaults or directives ran. NDJSON uses separate line diagnostics.
+
 ### 2) Observability Pipeline "Cost-Cut" Projection
 **Scenario**: Application telemetry events are massive, but a dashboard only needs 4-5 core fields.
 **Why Strime**: Using a "filter during parse" model instead of "parse then filter" significantly reduces CPU and memory load.
@@ -39,8 +68,8 @@ This feature is directly integrated into the adapter layer.
 
 This model is designed specifically for real-time and heavy-duty monitoring.
 
-### 6) Zero-Copy Archiving / Side-Channel Recording (Raw Mode)
-**Scenario**: Capturing matched JSON fragments as raw bytes (without objectification) to compress and store or forward to another stream.
+### 6) Archiving / Side-Channel Recording (Raw Mode)
+**Scenario**: Capturing whole records as raw bytes, including unselected fields to compress and store or forward to another stream.
 **Why Strime**: `emitMode: 'raw'` and `onRawMatch` allow receiving raw byte streams, avoiding the overhead of object materialization.
 **Example**: Forensic log storage, replay pipelines, data lineage channels.
 
@@ -48,21 +77,21 @@ This capability is explicitly available in the API.
 
 ### 7) Safe Stream Closure with Async Sinks (Drainable Output)
 **Scenario**: Writing matches asynchronously to disk, S3, or a queue, and requiring a guaranteed flush/close at the end of the process.
-**Why Strime**: The runtime layer collects pending promises and calls `onDrain` to ensure all output is finalized.
+**Why Strime**: The runtime waits for writes in order and calls `onDrain` after successful completion.
 **Example**: "Extract → compress/write → drain"
 
 This lifecycle behavior is a core part of the instance manager.
 
 ### 8) Multi-Query Workloads on Large Buffers (Indexed Mode)
 **Scenario**: Different teams running multiple distinct projection queries against the same large JSON buffer.
-**Why Strime**: For repeated queries, it can create a root-level index to jump directly to starting offsets.
+**Why Strime**: A reusable instance can apply different selections to the same buffer. Each read currently scans the whole document.
 **Note**: Indexed mode is supported for static buffers only and falls back to streaming for stream sources.
 
 This behavior and its constraints are clearly documented.
 
 ### 9) Skip-Heavy Mega-File Scanning (Chunked Engine)
 **Scenario**: Scanning a single massive buffer where selected fields are small but the fields to be skipped are very large.
-**Why Strime**: `executeChunked()` provides byte-level skip optimizations that can significantly increase throughput.
+**Why Strime**: `executeChunked()` validates the same JSON grammar even when tokens span chunks.
 **Example**: Forensic scanning, extracting specific fields from massive JSON dumps.
 
 The performance documentation provides benchmarked results for this specific scenario.

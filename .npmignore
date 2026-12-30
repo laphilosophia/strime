@@ -17,6 +17,7 @@ data/
 
 # Documentation (README is enough)
 docs/
+/REFACTOR-ROADMAP.md
 
 # Other
 *.log
