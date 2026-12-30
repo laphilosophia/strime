@@ -1,4 +1,4 @@
-import type { RecordIssue, RecordMetadata, RecordStatus } from './sink'
+import type { PendingInput, RecordIssue, RecordMetadata, RecordStatus } from './sink'
 
 const issueLimit = 16
 
@@ -6,6 +6,7 @@ const issueLimit = 16
 export class RecordTracker {
   readonly quality = { complete: 0, recovered: 0, partial: 0 }
   records?: RecordMetadata[]
+  pendingToken?: PendingInput
   start = 0
   end = 0
   private index = 0
@@ -18,6 +19,7 @@ export class RecordTracker {
 
   reset() {
     this.records = this.collect ? [] : undefined
+    this.pendingToken = undefined
     this.index = 0
     this.issues = undefined
     this.omitted = 0
@@ -37,6 +39,7 @@ export class RecordTracker {
     }
     if (this.issues) record.issues = this.issues
     if (this.omitted) record.omittedIssues = this.omitted
+    if (status === 'partial' && this.pendingToken) record.pendingToken = { ...this.pendingToken }
     this.issues = undefined
     this.omitted = 0
     this.quality[status]++

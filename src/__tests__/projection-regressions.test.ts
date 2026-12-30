@@ -5,6 +5,38 @@ const bytes = (s: string) => new TextEncoder().encode(s)
 const id = new StrimeParser('{ id }').parse()
 
 describe('TD-01 / #6', () => {
+  it('keeps colliding keys and values distinct across cache and chunk boundaries', () => {
+    const prefix = 'a'.repeat(29)
+    const bodies = [
+      'a'.repeat(14) + 'ü',
+      'a'.repeat(15) + 'ü',
+      'a'.repeat(13) + '😀',
+      'a'.repeat(16),
+      'a'.repeat(17),
+      'a'.repeat(17),
+      prefix + 'xa',
+      prefix + 'ya',
+      prefix + 'xa',
+      prefix + 'ü',
+      prefix + 'aü',
+      'a'.repeat(27) + '😀',
+      'a'.repeat(28) + '😀',
+      'a'.repeat(25) + '\\u00fc',
+      'a'.repeat(26) + '\\u00fc',
+      '\\uD800',
+      '\\uFEFF',
+      '\uFEFF',
+    ]
+    const json = '[' + bodies.map((s) => '{"amber":"ignored","actor":"' + s + '"}').join(',') + ']'
+    const expected = JSON.parse(json).map(({ actor }: { actor: string }) => ({ actor }))
+    const input = bytes(json)
+    const engine = new Engine(new StrimeParser('{ actor }').parse())
+    for (const size of [1, 2, 3, 7, 31, 32, input.length]) {
+      engine.reset()
+      expect(engine.executeChunked(input, size)).toStrictEqual(expected)
+    }
+  })
+
   it.each([
     'Muller',
     'Müller',

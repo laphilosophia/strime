@@ -1,3 +1,9 @@
+import type { PendingToken } from './tokenizer'
+
+export interface PendingInput extends PendingToken {
+  readonly expected: 'key' | 'value'
+}
+
 export type RecordStatus = 'complete' | 'recovered' | 'partial'
 
 export interface RecordIssue {
@@ -12,11 +18,12 @@ export interface RecordMetadata {
   status: RecordStatus
   issues?: RecordIssue[]
   omittedIssues?: number
+  pendingToken?: PendingInput
 }
 
 export interface ProjectionResult<T> {
   data: T
-  metadata: { documentComplete: boolean; records: RecordMetadata[] }
+  metadata: { documentComplete: boolean; records: RecordMetadata[]; pendingToken?: PendingInput }
 }
 
 /**
@@ -30,6 +37,7 @@ export interface StrimeStats {
   skipRatio: number
   quality?: Record<RecordStatus, number>
   documentComplete?: boolean
+  pendingToken?: PendingInput
 }
 
 /**

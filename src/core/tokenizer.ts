@@ -22,6 +22,14 @@ export interface Token {
   end: number
 }
 
+/** A byte range only. Reading it never consumes or converts the current token. */
+export interface PendingToken {
+  readonly kind: 'string' | 'number' | 'literal'
+  readonly state: 'unconfirmed' | 'incomplete'
+  readonly byteStart: number
+  readonly byteEnd: number
+}
+
 type State = 'idle' | 'string' | 'escape' | 'unicode' | 'number' | 'literal'
 type NumberState =
   | 'sign'
@@ -38,14 +46,21 @@ interface TokenizerOptions {
   signal?: AbortSignal
   /** Internal projection hooks. Standalone callers receive all values. */
   materialize?: () => boolean
+  inSkippedContainer?: () => boolean
   recoverSeparator?: (byte: number, position: number) => boolean
   onStart?: (byte: number, position: number) => void
 }
 
+const initialCapacity = 64 * 1024
+// Retain capacity across short bursts of small records between large values.
+const reuseWindow = 1024
+
 export class Tokenizer {
   private state: State = 'idle'
   private numberState: NumberState = 'zero'
-  private buffer = new Uint8Array(65536)
+  private buffer = new Uint8Array(initialCapacity)
+  private recentPeak = 0
+  private smallTokens = 0
   private length = 0
   private literal = ''
   private literalType = TokenType.NULL
@@ -67,6 +82,12 @@ export class Tokenizer {
   ) {}
 
   public reset() {
+    // An abandoned token will never reach emit(). Release its scratch space.
+    if (this.state !== 'idle' && this.buffer.length > initialCapacity) {
+      this.buffer = new Uint8Array(initialCapacity)
+      this.smallTokens = this.recentPeak = 0
+    }
+    this.token.value = undefined
     this.state = 'idle'
     this.pos = this.start = this.length = 0
     this.continuation = 0
@@ -78,13 +99,34 @@ export class Tokenizer {
   public processChunk(chunk: Uint8Array, onToken: (token: Token) => void, check?: () => void) {
     const base = this.pos
     this.checkAbort()
+    // Enter the retention check only on chunks that start with a grown buffer.
+    // Keep it out of the common token loop.
+    while (this.buffer.length > initialCapacity) {
+      if (!this.scan(chunk, base, check)) return
+      this.reviewCapacity()
+      onToken(this.token)
+    }
     while (this.scan(chunk, base, check)) onToken(this.token)
   }
 
   public *tokenize(chunk: Uint8Array): Generator<Token, void, undefined> {
     const base = this.pos
     this.checkAbort()
-    while (this.scan(chunk, base)) yield { ...this.token }
+    while (this.scan(chunk, base)) {
+      if (this.buffer.length > initialCapacity) this.reviewCapacity()
+      yield { ...this.token }
+    }
+  }
+
+  public getPendingToken(): PendingToken | undefined {
+    if (this.state === 'idle') return undefined
+    const kind = this.state === 'number' || this.state === 'literal' ? this.state : 'string'
+    return {
+      kind,
+      state: kind === 'number' && this.numberCanEnd() ? 'unconfirmed' : 'incomplete',
+      byteStart: this.start,
+      byteEnd: this.pos,
+    }
   }
 
   /** Flush a trailing number and reject incomplete tokens at end of input. */
@@ -92,6 +134,7 @@ export class Tokenizer {
     this.checkAbort()
     if (this.state === 'number') {
       this.endNumber()
+      if (this.buffer.length > initialCapacity) this.reviewCapacity()
       onToken(this.token)
     } else if (this.state !== 'idle') throw new TokenizationError('Incomplete JSON token', this.pos)
   }
@@ -99,6 +142,7 @@ export class Tokenizer {
   public nextToken(): Token {
     if (this.state === 'number') {
       this.endNumber()
+      if (this.buffer.length > initialCapacity) this.reviewCapacity()
       return { ...this.token }
     }
     this.finish(() => {})
@@ -232,6 +276,23 @@ export class Tokenizer {
     return true
   }
 
+  // A skipped subtree can contain millions of tokens between two scratch uses.
+  private reviewCapacity() {
+    if (this.options.inSkippedContainer?.()) return
+    const type = this.token.type
+    const used = type === TokenType.STRING || type === TokenType.NUMBER ? this.length : 0
+    if (used > this.buffer.length / 2) {
+      this.smallTokens = this.recentPeak = 0
+      return
+    }
+    this.recentPeak = Math.max(this.recentPeak, used)
+    if (++this.smallTokens < reuseWindow) return
+    let capacity = initialCapacity
+    while (capacity < this.recentPeak) capacity *= 2
+    this.buffer = new Uint8Array(capacity)
+    this.smallTokens = this.recentPeak = 0
+  }
+
   private startLiteral(literal: string, type: TokenType) {
     this.state = 'literal'
     this.literal = literal
@@ -280,6 +341,15 @@ export class Tokenizer {
         while (i < this.length && this.buffer[i] === cached.charCodeAt(i)) i++
         if (i === this.length) return cached
       }
+      return this.decodeCacheMiss(slot)
+    }
+    const text = this.decoder.decode(this.buffer.subarray(0, this.length))
+    return this.escaped ? JSON.parse('"' + text + '"') : text
+  }
+
+  private decodeCacheMiss(slot: number): string {
+    // Bound the cost of building a temporary ASCII prefix on a miss.
+    if (this.length <= 16) {
       let key = ''
       for (let i = 0; i < this.length; i++) {
         if (this.buffer[i] >= 128) return this.decoder.decode(this.buffer.subarray(0, this.length))
@@ -289,7 +359,9 @@ export class Tokenizer {
       return key
     }
     const text = this.decoder.decode(this.buffer.subarray(0, this.length))
-    return this.escaped ? JSON.parse('"' + text + '"') : text
+    // In valid UTF-8 only ASCII has one UTF-16 code unit per byte.
+    if (text.length === this.length) this.stringCache[slot] = text
+    return text
   }
 
   private numberByte(b: number): boolean {
@@ -312,10 +384,13 @@ export class Tokenizer {
     return true
   }
 
-  private endNumber() {
+  private numberCanEnd() {
     const state = this.numberState
-    if (state === 'sign' || state === 'point' || state === 'exponent' || state === 'exponentSign')
-      throw new TokenizationError('Incomplete number', this.pos)
+    return state === 'zero' || state === 'integer' || state === 'fraction' || state === 'digits'
+  }
+
+  private endNumber() {
+    if (!this.numberCanEnd()) throw new TokenizationError('Incomplete number', this.pos)
     return this.emit(TokenType.NUMBER, this.keep ? this.parseNumber() : undefined)
   }
 

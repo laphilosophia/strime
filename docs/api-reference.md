@@ -86,7 +86,7 @@ interface StrimeOptions {
 
 Reads require a complete JSON document by default. NDJSON always requires a complete document per nonempty line.
 
-With `allowPartial: true`, premature EOF inside a container returns the available root projection. A closed array item can appear in this snapshot before its delimiter arrives. The match budget applies to that item. By default it does not trigger a callback or increment `matchedCount`.
+With `allowPartial: true`, premature EOF inside a container returns the available root projection. A partial root object or a closed array item awaiting its delimiter consumes one match from the budget, even with metadata disabled. By default these snapshots do not trigger callbacks or increment `matchedCount`. An unfinished root array item consumes no match.
 
 Experimental structural recovery also accepts `!` around object values and a missing colon before a non-string value. A string after a key could be the next key, so that case fails. Invalid literals, malformed numbers such as `12e}`, bad escapes and invalid UTF-8 still fail during scanning.
 
@@ -96,7 +96,31 @@ An object or scalar root counts as one match at EOF. Each root array element cou
 
 `collectResults: false` returns `undefined` and avoids retaining the root array. Subscriptions use this behavior. The runtime waits for asynchronous writes in order. `mode: 'indexed'` currently performs a complete scan on every read.
 
-JSON numbers use JavaScript `number` semantics, including rounding outside the safe integer range. Preserve identifiers and exact decimal amounts as JSON strings at the source when precision matters.
+### Numeric precision
+
+Projected JSON numbers follow JavaScript `number` semantics, as in `JSON.parse`.
+Distinct identifiers can round to the same value. Decimal scale and exponent
+spelling are lost, and extreme exponents can yield infinity or signed zero.
+Record status `complete` describes parsing and recovery, not numeric precision.
+
+```ts
+const source = '{"id":9007199254740993,"amount":1.2300}'
+await query(source, '{ id, amount }')
+// { id: 9007199254740992, amount: 1.23 }
+await query(source, '{ id @coerce(type: "string"), amount @coerce(type: "string") }')
+// { id: "9007199254740992", amount: "1.23" }
+```
+
+Directives run after conversion. For exact identifiers or decimal amounts,
+send JSON strings such as `{"id":"9007199254740993","amount":"1.2300"}`.
+The consumer can then parse integer strings with `BigInt` or apply its own
+decimal and rounding rules.
+
+For unquoted numbers, `emitMode: 'raw'` with `sink.onRawMatch` preserves the
+whole input record, including unselected fields. Use a precision-aware reader
+on those bytes. The collected projection still uses `number`. Pass the original
+JSON text, bytes or stream. Object inputs are serialized with `JSON.stringify`
+and cannot recover the original numeric spelling.
 
 ### Record metadata and telemetry
 
@@ -143,13 +167,40 @@ await query(stream, '{ id }', {
 })
 ```
 
-With metadata enabled, each delivered snapshot counts against `maxMatches`.
+With metadata enabled, each delivered snapshot also increments `matchedCount`.
 `stats.quality` holds the three status counts, which sum to `matchedCount`.
 `documentComplete` reports root closure, even when recovery was needed. A truncated
 array can have only complete records. Engine reset restarts offsets and indices,
 while counters and budgets span documents. Collection retains one metadata entry
 per record. Streaming with collection disabled retains no history of delivered
 records in the tracker. NDJSON adapters use their own line/error APIs.
+
+#### An unfinished token at EOF
+
+With both `allowPartial` and `metadata` enabled, an open container can end while
+the tokenizer is still reading a key or value. Inspect `metadata.pendingToken`
+or `stats.pendingToken` after EOF. A partial root object also carries it on the
+record passed to the callback. An unfinished array item has no record of its own.
+Its diagnostic stays on the document and never attaches to the preceding item.
+
+```ts
+const result = await query('{"id":7', '{ id }', { allowPartial: true, metadata: true })
+// result.data is {}
+// result.metadata.pendingToken is
+// { kind: 'number', state: 'unconfirmed', byteStart: 6, byteEnd: 7, expected: 'value' }
+```
+
+`unconfirmed` means the current digits could form a valid number but more digits
+could follow. A space after the 7 confirms the value. In contrast, `7e`, `tru`
+and an unclosed string are `incomplete`. A valid standalone number can end at EOF.
+The diagnostic contains the UTF-8 range and the grammatical expectation
+(`key` or `value`). It omits the token contents, including those of ignored fields.
+If only a closing bracket or brace is missing, there may be no pending token.
+Low-level `Tokenizer.getPendingToken()` provides the lexical fields without
+consuming input. The engine supplies `expected` from the enclosing container.
+Telemetry receives a separate copy of the pending token range. In recovery
+mode an unfinished token can conflict with its expected role. For example,
+`{"id":7,tru` reports a literal where a key was expected and preserves `id`.
 
 ### `SubscriptionOptions`
 
@@ -249,6 +300,11 @@ engine.reset()
 - `getResult()`: Signal EOF, validate and retrieve the result
 - `getStats()`: Retrieve performance telemetry
 - `reset()`: Clear document state for reuse. Budgets and statistics remain cumulative
+
+After EOF, repeated `getResult()` calls return the same projection without
+publishing or charging it again. Call `reset()` before supplying more input.
+If processing a chunk or finalizing a document throws, subsequent reads and
+chunks rethrow that failure until reset. Earlier deliveries remain in effect.
 
 ### `Tokenizer`
 

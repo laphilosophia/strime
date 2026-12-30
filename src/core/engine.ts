@@ -64,6 +64,7 @@ export class Engine {
   private sink?: OutputSink
   private guard?: FanOutGuard
   private matchedCount = 0
+  private unpublishedSnapshots = 0
   private processedBytes = 0
   private documentBytes = 0
   private startTime = performance.now()
@@ -72,7 +73,8 @@ export class Engine {
   private pending?: { value: unknown; raw?: Uint8Array }
   private recovered = false
   private tracker?: RecordTracker
-  private partialFinalized = false
+  private ended = false
+  private failure?: { error: unknown }
   private chunk?: Uint8Array
   private chunkBase = 0
   private rawStart?: number
@@ -100,6 +102,7 @@ export class Engine {
             return true
           }
         : undefined,
+      inSkippedContainer: () => this.skipStart !== undefined,
       materialize: () => {
         const frame = this.stack.at(-1)
         if (!frame) return true
@@ -131,7 +134,8 @@ export class Engine {
     this.pending = undefined
     this.recovered = false
     this.tracker?.reset()
-    this.partialFinalized = false
+    this.ended = false
+    this.failure = undefined
     this.documentBytes = 0
     this.chunk = undefined
     this.rawStart = undefined
@@ -159,18 +163,36 @@ export class Engine {
   }
 
   public processChunk(chunk: Uint8Array) {
-    this.chunkBase = this.documentBytes
-    this.processedBytes += chunk.length
-    this.documentBytes += chunk.length
-    this.enforceBudget()
-    this.chunk = chunk
-    this.tokenizer.processChunk(chunk, this.handleToken, this.enforceBudget)
-    if (this.rawStart !== undefined && chunk.length) {
-      this.fragments.push(
-        new Uint8Array(chunk.subarray(Math.max(0, this.rawStart - this.chunkBase)))
-      )
+    if (this.failure) throw this.failure.error
+    if (this.ended)
+      throw new TokenizationError('Call reset() before input after EOF', this.documentBytes)
+    try {
+      this.chunkBase = this.documentBytes
+      this.processedBytes += chunk.length
+      this.documentBytes += chunk.length
+      this.enforceBudget()
+      this.chunk = chunk
+      this.tokenizer.processChunk(chunk, this.handleToken, this.enforceBudget)
+      if (this.rawStart !== undefined && chunk.length) {
+        this.fragments.push(
+          new Uint8Array(chunk.subarray(Math.max(0, this.rawStart - this.chunkBase)))
+        )
+      }
+    } catch (error) {
+      this.fail(error)
+    } finally {
+      this.chunk = undefined
     }
-    this.chunk = undefined
+  }
+
+  private fail(error: unknown): never {
+    this.failure = { error }
+    this.complete = false
+    this.pending = undefined
+    this.finalResult = undefined
+    this.fragments = []
+    this.stack = []
+    throw error
   }
 
   private enforceBudget = () => {
@@ -195,6 +217,7 @@ export class Engine {
       ...(this.tracker && {
         quality: { ...this.tracker.quality },
         documentComplete: this.complete,
+        ...(this.tracker.pendingToken && { pendingToken: { ...this.tracker.pendingToken } }),
       }),
       processedBytes: this.processedBytes,
       durationMs: duration,
@@ -203,38 +226,73 @@ export class Engine {
     }
   }
 
+  // Inspect before flushing so an unexpected number cannot enter a snapshot.
+  private checkBoundary(message: string) {
+    const token = this.tokenizer.getPendingToken()
+    if (!token) return
+    if (token.state === 'incomplete')
+      throw new TokenizationError(
+        token.kind === 'number' ? 'Incomplete number' : 'Incomplete JSON token',
+        token.byteEnd
+      )
+    throw new TokenizationError(message, token.byteStart)
+  }
+
   /** Signal EOF. A root record is only published after trailing input is checked. */
   public getResult(): any {
+    if (this.failure) throw this.failure.error
+    if (!this.ended) {
+      this.ended = true
+      try {
+        this.finalize()
+      } catch (error) {
+        this.fail(error)
+      }
+    }
+    return this.result(this.finalResult)
+  }
+
+  private finalize() {
     this.enforceBudget()
     if (!this.complete && this.options.allowPartial && this.stack.length) {
-      // At these boundaries an unfinished token cannot be part of the snapshot.
-      const state = this.stack[this.stack.length - 1].state
-      if (state === 'after' || state === 'colon')
-        this.tokenizer.finish(({ start }) => {
-          throw new TokenizationError(
-            state === 'after' ? 'Expected comma' : 'Expected colon',
-            start
-          )
-        })
+      const { state, array } = this.stack[this.stack.length - 1]
+      if (state === 'after') this.checkBoundary('Expected comma')
+      if (state === 'colon') this.checkBoundary('Expected colon')
+      // A truncated array element may have no record to attach diagnostics to.
+      if (this.tracker) {
+        const token = this.tokenizer.getPendingToken()
+        if (token)
+          this.tracker.pendingToken = {
+            ...token,
+            expected: !array && (state === 'first' || state === 'next') ? 'key' : 'value',
+          }
+      }
       const root = this.stack[0]
-      if (this.tracker && !this.partialFinalized && (!root.array || this.pending)) {
+      if (this.tracker && (!root.array || this.pending)) {
         if (!root.array) this.stage(root.result, this.documentBytes)
         this.tracker.note('UNEXPECTED_EOF', this.documentBytes)
         this.publish(true)
-        this.partialFinalized = true
-      } else if (this.pending) this.checkMatchLimit()
-      return this.result(root.result)
+      } else if (this.pending || !root.array) {
+        this.checkMatchLimit()
+        this.unpublishedSnapshots++
+      }
+      if (this.options.collectResults !== false) this.finalResult = root.result
+      return
     }
-    this.tokenizer.finish(this.handleToken)
+    if (this.complete) this.checkBoundary('Unexpected trailing input')
+    else this.tokenizer.finish(this.handleToken)
     if (!this.complete) throw new TokenizationError('Incomplete JSON document', this.documentBytes)
     this.publish()
-    return this.result(this.finalResult)
   }
 
   private result(data: unknown) {
     if (this.options.collectResults === false) return undefined
     if (!this.tracker?.records) return data
-    return { data, metadata: { documentComplete: this.complete, records: this.tracker.records } }
+    const { records, pendingToken } = this.tracker
+    return {
+      data,
+      metadata: { documentComplete: this.complete, records, ...(pendingToken && { pendingToken }) },
+    }
   }
 
   private handleToken = (token: Token) => {
@@ -287,7 +345,7 @@ export class Engine {
       const key = token.value as string
       const field = fields && Object.hasOwn(fields, key) ? fields[key] : undefined
       frame.field = field === true ? leaf : field || undefined
-      frame.key = frame.field?.alias ?? key
+      frame.key = frame.field ? (frame.field.alias ?? key) : undefined
       return
     }
 
@@ -391,7 +449,7 @@ export class Engine {
 
   private checkMatchLimit() {
     const max = this.options.budget?.maxMatches
-    if (max !== undefined && this.matchedCount >= max)
+    if (max !== undefined && this.matchedCount + this.unpublishedSnapshots >= max)
       throw new BudgetExhaustedError('Match limit exceeded: ' + max, 'MATCHES')
   }
 

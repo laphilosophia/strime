@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { build, Engine, query, subscribe, TokenizationError } from '../index'
+import { build, Engine, query, subscribe, TokenizationError, Tokenizer } from '../index'
 import type { RecordMetadata, StrimeStats } from '../index'
 
 const bytes = (s: string) => new TextEncoder().encode(s)
@@ -9,6 +9,129 @@ const input = bytes(fixture)
 const records = ['{"id":"ü😃"}', '{"id" 2}', '{"id":3}']
 const projected = [{ id: 'ü😃' }, { id: 2 }, { id: 3 }]
 const quality = { complete: 1, recovered: 1, partial: 1 }
+
+describe('partial EOF diagnostics', () => {
+  it('isolates telemetry from the record and document ranges', async () => {
+    const result = await query('{"id":7', '{ id }', {
+      allowPartial: true,
+      metadata: true,
+      sink: {
+        onStats(stats) {
+          if (stats.pendingToken) Object.assign(stats.pendingToken, { byteStart: 999 })
+        },
+      },
+    })
+    expect(result.metadata.pendingToken?.byteStart).toBe(6)
+    expect(result.metadata.records[0].pendingToken?.byteStart).toBe(6)
+  })
+
+  it('requires reset before accepting more input after partial EOF', () => {
+    const engine = new Engine({}, { allowPartial: true, metadata: true })
+    engine.processChunk(bytes('[1'))
+    const first = engine.getResult()
+    expect(() => engine.processChunk(bytes('2]'))).toThrow(/reset/)
+    expect(engine.getResult()).toEqual(first)
+    engine.reset()
+    expect(engine.execute(bytes('[12]')).metadata).not.toHaveProperty('pendingToken')
+  })
+
+  it.each([
+    ['7', 'number', 'unconfirmed'],
+    ['-0', 'number', 'unconfirmed'],
+    ['-1.5', 'number', 'unconfirmed'],
+    ['1e+9', 'number', 'unconfirmed'],
+    ['-', 'number', 'incomplete'],
+    ['0.', 'number', 'incomplete'],
+    ['12e', 'number', 'incomplete'],
+    ['12e-', 'number', 'incomplete'],
+    ['tru', 'literal', 'incomplete'],
+    ['nu', 'literal', 'incomplete'],
+    ['"ü😃', 'string', 'incomplete'],
+    ['"x\\', 'string', 'incomplete'],
+    ['"\\u00', 'string', 'incomplete'],
+  ])('keeps %s out of the projection across all byte splits', (suffix, kind, state) => {
+    const prefix = '{"x":"ü","id":'
+    const b = bytes(prefix + suffix)
+    const pendingToken = {
+      kind,
+      state,
+      byteStart: bytes(prefix).length,
+      byteEnd: b.length,
+      expected: 'value',
+    }
+    const onMatch = vi.fn()
+    const engine = new Engine({ id: true }, { metadata: true, allowPartial: true, onMatch })
+    for (let split = 0; split <= b.length; split++) {
+      engine.reset()
+      onMatch.mockClear()
+      engine.processChunk(b.subarray(0, split))
+      engine.processChunk(b.subarray(split))
+      const result = engine.getResult()
+      expect(result.data).toEqual({})
+      expect(result.metadata.pendingToken).toStrictEqual(pendingToken)
+      expect(result.metadata.records[0].pendingToken).toStrictEqual(pendingToken)
+      expect(engine.getStats().pendingToken).toStrictEqual(pendingToken)
+      expect(engine.getResult()).toEqual(result)
+      expect(onMatch).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({ pendingToken }))
+    }
+  })
+
+  it('keeps document diagnostics for a dropped array item off the preceding record', async () => {
+    const opts = { metadata: true, allowPartial: true } as const
+    const r = await query('[{"id":1},7', '{ id }', opts)
+    expect(r.data).toEqual([{ id: 1 }])
+    expect(r.metadata.pendingToken).toMatchObject({
+      kind: 'number',
+      expected: 'value',
+      state: 'unconfirmed',
+    })
+    expect(r.metadata.records).toHaveLength(1)
+    expect(r.metadata.records[0]).not.toHaveProperty('pendingToken')
+    const onStats = vi.fn(),
+      onMatch = vi.fn()
+    await query('[{"id":1},7', '{ id }', {
+      ...opts,
+      collectResults: false,
+      sink: { onStats, onMatch },
+    })
+    expect(onMatch).toHaveBeenCalledTimes(1)
+    expect(onStats).toHaveBeenCalledWith(
+      expect.objectContaining({ matchedCount: 1, pendingToken: r.metadata.pendingToken })
+    )
+  })
+
+  it('distinguishes an unfinished key from an unselected value and clears state on reset', () => {
+    const engine = new Engine({ id: true }, { metadata: true, allowPartial: true })
+    expect(engine.execute(bytes('{"id":7,"ü')).metadata.pendingToken.expected).toBe('key')
+    engine.reset()
+    const unselected = engine.execute(bytes('{"id":7,"hidden":["secret'))
+    expect(unselected.metadata.pendingToken.expected).toBe('value')
+    expect(JSON.stringify(unselected)).not.toContain('secret')
+    engine.reset()
+    const terminated = engine.execute(bytes('{"id":7 '))
+    expect(terminated.data).toEqual({ id: 7 })
+    expect(terminated.metadata).not.toHaveProperty('pendingToken')
+    expect(engine.getStats()).not.toHaveProperty('pendingToken')
+  })
+
+  it('does not consume a prefix during a tokenizer inspection', () => {
+    const tokenizer = new Tokenizer()
+    const values: unknown[] = []
+    tokenizer.processChunk(bytes('7'), (t) => values.push(t.value))
+    expect(tokenizer.getPendingToken()?.state).toBe('unconfirmed')
+    tokenizer.processChunk(bytes('12 '), (t) => values.push(t.value))
+    expect(values).toEqual([712])
+    expect(tokenizer.getPendingToken()).toBeUndefined()
+  })
+
+  it('keeps strict and metadata-disabled behavior unchanged', async () => {
+    await expect(query('{"id":7', '{ id }', { metadata: true })).rejects.toThrow(TokenizationError)
+    expect(await query('{"id":7', '{ id }', { allowPartial: true })).toEqual({})
+    const root = await query('7', '{ id }', { metadata: true, allowPartial: true })
+    expect(root.data).toBe(7)
+    expect(root.metadata).not.toHaveProperty('pendingToken')
+  })
+})
 
 describe('record metadata', () => {
   it('maps each record to original UTF-8 bytes at every split, including raw output', () => {

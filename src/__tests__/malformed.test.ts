@@ -2,6 +2,25 @@ import { describe, expect, it, vi } from 'vitest'
 import { Engine, StrimeParser, TokenizationError, query } from '../index'
 
 describe('Partial JSON recovery', () => {
+  it.each([
+    ['{"id":7 8', 8],
+    ['{"id" 7', 6],
+    ['{"id":7 8e', 10],
+    ['{"id" "x', 8],
+  ] as const)('rejects repeated EOF without emitting a snapshot for %s', (input, position) => {
+    for (const metadata of [false, true]) {
+      const onMatch = vi.fn()
+      const engine = new Engine({ id: true }, { allowPartial: true, metadata, onMatch })
+      engine.processChunk(new TextEncoder().encode(input))
+      for (let i = 0; i < 2; i++)
+        expect(() => engine.getResult()).toThrow(
+          expect.objectContaining({ code: 'TOKENIZATION_ERROR', position })
+        )
+      expect(onMatch).not.toHaveBeenCalled()
+      expect(engine.getStats().matchedCount).toBe(0)
+    }
+  })
+
   const map = new StrimeParser('{ id, amount }').parse()
   const encode = (text: string) => new TextEncoder().encode(text)
 
@@ -96,6 +115,67 @@ describe('Partial JSON recovery', () => {
 })
 
 describe('TD-04 / document validation', () => {
+  it('rethrows a synchronous raw sink failure without retaining the input view', () => {
+    const error = new Error('sink failed')
+    const onRawMatch = vi.fn(() => {
+      throw error
+    })
+    const engine = new Engine({}, { emitMode: 'raw', sink: { onRawMatch } })
+    const input = new TextEncoder().encode('[1,2]')
+    expect(() => engine.executeChunked(input, 1)).toThrow(error)
+    expect(engine['chunk']).toBeUndefined()
+    expect(() => engine.getResult()).toThrow(error)
+    expect(onRawMatch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['{"id":1,', '[{"id":1}'])('charges snapshots once across reset for %s', (json) => {
+    const engine = new Engine({ id: true }, { allowPartial: true, budget: { maxMatches: 1 } })
+    const input = new TextEncoder().encode(json)
+    const first = engine.execute(input)
+    expect(engine.getResult()).toEqual(first)
+    expect(engine.getStats().matchedCount).toBe(0)
+    engine.reset()
+    expect(() => engine.execute(input)).toThrow(
+      expect.objectContaining({ code: 'BUDGET_EXHAUSTED_MATCHES' })
+    )
+  })
+
+  it.each(['true', '8 ', '!'])('keeps failures terminal until reset for suffix %s', (suffix) => {
+    const onMatch = vi.fn()
+    const engine = new Engine({ id: true }, { metadata: true, onMatch })
+    const encode = (s: string) => new TextEncoder().encode(s)
+    const input = encode('{"id":7} ' + suffix)
+    expect(() => engine.processChunk(input)).toThrow(TokenizationError)
+    expect(engine['chunk']).toBeUndefined()
+    expect(() => engine.getResult()).toThrow(TokenizationError)
+    expect(() => engine.processChunk(encode(' '))).toThrow(TokenizationError)
+    expect(engine.getStats().documentComplete).toBe(false)
+    expect(onMatch).not.toHaveBeenCalled()
+    engine.reset()
+    expect(engine.execute(encode('{"id":8}')).data).toEqual({ id: 8 })
+    expect(onMatch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('checks partial object budgets with metadata=%s', async (metadata) => {
+    const options = { allowPartial: true, metadata, budget: { maxMatches: 0 } }
+    await expect(query('{"id":1,', '{ id }', options)).rejects.toMatchObject({
+      code: 'BUDGET_EXHAUSTED_MATCHES',
+    })
+  })
+
+  it.each([false, true])(
+    'rejects trailing numbers on every EOF read (allowPartial=%s)',
+    (allowPartial) => {
+      const onMatch = vi.fn()
+      const engine = new Engine({ id: true }, { allowPartial, onMatch })
+      engine.processChunk(new TextEncoder().encode('{"id":7} 8'))
+      for (let i = 0; i < 2; i++)
+        expect(() => engine.getResult()).toThrow(
+          expect.objectContaining({ code: 'TOKENIZATION_ERROR', position: 9 })
+        )
+      expect(onMatch).not.toHaveBeenCalled()
+    }
+  )
   it.each([
     '',
     ' ',

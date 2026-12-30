@@ -11,30 +11,72 @@ function arrayBuffer(count, makeRow) {
   return Buffer.from(`[${Array.from({ length: count }, (_, i) => makeRow(i)).join(',')}]`)
 }
 
-function project(api, input, schema, select, { chunk, eager = false, native = false } = {}) {
-  const source = JSON.parse(input.toString('utf8'))
-  const expected = source.map(select)
-  const { Engine, StrimeParser } = api
-  const map = new StrimeParser(schema).parse()
-  return {
-    input,
-    records: expected.length,
-    run() {
-      if (native) return JSON.parse(input.toString('utf8')).map(select)
-      const engine = new Engine(map)
-      // Benchmark-only control. Use the exact same grammar and projection code,
-      // changing only whether ignored strings and numbers are decoded.
-      if (eager) {
-        assert.equal(typeof engine.tokenizer.options.materialize, 'function')
-        engine.tokenizer.options.materialize = () => true
-      }
-      return chunk ? engine.executeChunked(input, chunk) : engine.execute(input)
-    },
-    verify: (result) => assert.deepStrictEqual(result, expected),
+// Only the extra inspection pass installs counters. Include ASCII cache hits
+// in decodeString calls, and distinguish object keys from string values.
+function instrument(engine, counts) {
+  const tokenizer = engine.tokenizer
+  const decode = tokenizer.decodeString.bind(tokenizer)
+  const number = tokenizer.parseNumber.bind(tokenizer)
+  tokenizer.decodeString = () => {
+    const parent = engine.stack.at(-1)
+    if (parent && !parent.array && (parent.state === 'first' || parent.state === 'next'))
+      counts.keys++
+    else counts.strings++
+    return decode()
+  }
+  tokenizer.parseNumber = () => {
+    counts.numbers++
+    return number()
   }
 }
 
-function numeric(api, mode, variant) {
+function forceConversion(engine) {
+  assert.equal(typeof engine.tokenizer.options.materialize, 'function')
+  engine.tokenizer.options.materialize = () => true
+  return engine
+}
+
+function projection(api, input, schema, expected, records, { chunk, eager, native, inspect }) {
+  const map = new api.StrimeParser(schema).parse()
+  function execute(counts) {
+    const engine = new api.Engine(map)
+    if (eager) forceConversion(engine)
+    if (counts) instrument(engine, counts)
+    return chunk ? engine.executeChunked(input, chunk) : engine.execute(input)
+  }
+  const verify = (result) => assert.deepStrictEqual(result, expected)
+  return {
+    input,
+    records,
+    run: native ?? (() => execute()),
+    verify,
+    inspect: inspect
+      ? () => {
+          const counts = { keys: 0, strings: 0, numbers: 0 }
+          verify(execute(counts))
+          if (Array.isArray(inspect)) {
+            const [keys, strings, numbers] = inspect
+            assert.deepStrictEqual(counts, {
+              keys: keys * records,
+              strings: strings * records,
+              numbers: numbers * records,
+            })
+          }
+          return counts
+        }
+      : undefined,
+  }
+}
+
+function project(api, input, schema, select, options = {}) {
+  const expected = JSON.parse(input.toString('utf8')).map(select)
+  return projection(api, input, schema, expected, expected.length, {
+    ...options,
+    native: options.native ? () => JSON.parse(input.toString('utf8')).map(select) : undefined,
+  })
+}
+
+function numeric(api, mode, variant, inspect = false) {
   const status = [
     'ok',
     'Müller',
@@ -66,7 +108,54 @@ function numeric(api, mode, variant) {
   return project(api, input, schema, select, {
     eager: variant === 'eager',
     native: variant === 'native',
+    inspect: inspect && [5, 1, variant === 'eager' ? 4 : { status: 0, mixed: 2, full: 4 }[mode]],
+    chunk: inspect ? 64 * KiB : undefined,
   })
+}
+
+function nestedText(api, mode, variant) {
+  const labels = ['ü', '\n', '"', '😃']
+  const input = arrayBuffer(12000, (i) => {
+    const length = i < 3 ? 65535 + i : 2048
+    return JSON.stringify({
+      id: i,
+      status: i % 2 ? 'ok' : 'retry',
+      info: {
+        tag: 'x'.repeat(29 + (i % 2)) + 'ü',
+        memo: 'm'.repeat(length - 4) + 'ü' + labels[i % labels.length],
+        count: i + 0.25,
+      },
+    })
+  })
+  const [schema, select] = {
+    low: ['{ id }', ({ id }) => ({ id })],
+    medium: [
+      '{ id, status, info { tag } }',
+      ({ id, status, info }) => ({ id, status, info: { tag: info.tag } }),
+    ],
+    full: ['{ id, status, info { tag, memo, count } }', (row) => row],
+  }[mode]
+  const perRow = { low: [3, 0, 1], medium: [6, 2, 1], full: [6, 3, 2] }
+  return project(api, input, schema, select, {
+    chunk: 64 * KiB,
+    eager: variant === 'eager',
+    inspect: perRow[variant === 'eager' ? 'full' : mode],
+  })
+}
+
+function selectionCases() {
+  const cases = {}
+  for (const variant of ['lazy', 'eager']) {
+    for (const [level, mode] of [
+      ['low', 'status'],
+      ['medium', 'mixed'],
+      ['full', 'full'],
+    ]) {
+      cases[`numeric-${level}-${variant}`] = (api) => numeric(api, mode, variant, true)
+      cases[`text-${level}-${variant}`] = (api) => nestedText(api, level, variant)
+    }
+  }
+  return cases
 }
 
 function skipped(api, chunk) {
@@ -275,7 +364,7 @@ function local(api, native) {
 // The jsongen fixture is larger than a single V8 string. In this file the
 // two arrays below store one complete JSON object per line. Parse those
 // records independently outside the timer to verify the whole projection.
-function dataset(api, key, fields) {
+function dataset(api, key, fields, variant) {
   const input = readFileSync('data/data_1gb.json')
   const start = input.indexOf(`\n  "${key}": [`)
   assert.ok(start >= 0, `Missing array ${key}`)
@@ -295,13 +384,14 @@ function dataset(api, key, fields) {
     expected.push(selected)
     pos = lf + 1
   }
-  const map = new api.StrimeParser(`{ ${key} { ${fields.join(', ')} } }`).parse()
-  return {
+  return projection(
+    api,
     input,
-    records: expected.length,
-    run: () => new api.Engine(map).executeChunked(input),
-    verify: (result) => assert.deepStrictEqual(result, { [key]: expected }),
-  }
+    `{ ${key} { ${fields.join(', ')} } }`,
+    { [key]: expected },
+    expected.length,
+    { chunk: 64 * KiB, eager: variant === 'eager', inspect: !!variant }
+  )
 }
 
 function nesting(api) {
@@ -321,7 +411,50 @@ function nesting(api) {
   }
 }
 
+function textCases() {
+  // Equal source widths isolate the short-string threshold. The collision
+  // pair shares its length and boundary bytes but differs near the end.
+  const cases = {
+    'ascii-5': () => 'actor',
+    'ascii-5-collision': (i) => (i % 2 ? 'actor' : 'amber'),
+    'ascii-5-unique': (i) => String(i).padStart(5, '0'),
+    'ascii-8-unique': (i) => String(i).padStart(8, '0'),
+    'ascii-9-unique': (i) => String(i).padStart(9, '0'),
+    'ascii-16-unique': (i) => String(i).padStart(16, '0'),
+    'ascii-17-unique': (i) => String(i).padStart(17, '0'),
+    'ascii-31': () => 'a'.repeat(31),
+    'ascii-32': () => 'a'.repeat(32),
+    'ascii-collision': (i) => 'a'.repeat(29) + (i % 2 ? 'x' : 'y') + 'a',
+    'ascii-unique': (i) => String(i).padStart(31, '0'),
+    'utf8-31': () => 'a'.repeat(27) + '😀',
+    'utf8-32': () => 'a'.repeat(28) + '😀',
+    'escape-31': () => 'a'.repeat(25) + '\\u00fc',
+    'escape-32': () => 'a'.repeat(26) + '\\u00fc',
+  }
+  return Object.fromEntries(
+    Object.entries(cases).map(([name, body]) => [
+      name,
+      (api) =>
+        project(
+          api,
+          arrayBuffer(rows, (i) => '{"name":"' + body(i) + '"}'),
+          '{ name }',
+          ({ name }) => ({ name }),
+          { chunk: 64 * KiB }
+        ),
+    ])
+  )
+}
+
 export const suites = {
+  text: textCases(),
+  selection: selectionCases(),
+  'selection-dataset': {
+    'transactions-lazy': (api) =>
+      dataset(api, 'transactions', ['id', 'currency', 'total', 'status'], 'lazy'),
+    'transactions-eager': (api) =>
+      dataset(api, 'transactions', ['id', 'currency', 'total', 'status'], 'eager'),
+  },
   core: {
     ...Object.fromEntries(
       ['status', 'mixed', 'full'].flatMap((mode) =>
@@ -388,17 +521,29 @@ export function prepare(module, name) {
   }
 }
 
-export function checkCore({ Engine, StrimeParser }) {
+export function checkCore({ Engine, StrimeParser }, includeEager = false) {
   const map = new StrimeParser('{ id, name }').parse()
   const input = Buffer.from(
     `{"skip":["\\"}ü",{"x":1}],"\\u0069d":-0,"name":"${'a'.repeat(65535)}ü\\u00fc"}`
   )
   const { id, name } = JSON.parse(input.toString())
-  for (const chunk of [1, 31, 32, 4096, 65536])
-    assert.deepStrictEqual(new Engine(map).executeChunked(input, chunk), { id, name })
-  for (const bad of ['{"id":1,"skip":12e}', '{"id":1', '{"skip":[1,]}']) {
-    assert.throws(() => new Engine(map).executeChunked(Buffer.from(bad), 1), {
-      code: 'TOKENIZATION_ERROR',
-    })
+  const invalid = [
+    ['{"id":1,"skip":12e}', 18],
+    ['{"id":1', 7],
+    ['{"skip":[1,]}', 11],
+    [Buffer.concat([Buffer.from('{"skip":"'), Buffer.from([255]), Buffer.from('"}')]), 9],
+  ]
+  for (const eager of includeEager ? [false, true] : [false]) {
+    const create = () => (eager ? forceConversion(new Engine(map)) : new Engine(map))
+    for (const chunk of [1, 31, 32, 4096, 65536])
+      assert.deepStrictEqual(create().executeChunked(input, chunk), { id, name })
+    for (const [bad, position] of invalid) {
+      const bytes = Buffer.from(bad)
+      for (const chunk of [1, bytes.length])
+        assert.throws(() => create().executeChunked(bytes, chunk), {
+          code: 'TOKENIZATION_ERROR',
+          position,
+        })
+    }
   }
 }

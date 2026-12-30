@@ -36,7 +36,7 @@ const median = (values) => {
 
 async function measure(name) {
   const api = await import(pathToFileURL(entry).href)
-  const { bytes, records, sha256, run, verify, repetitions = 1 } = prepare(api, name)
+  const { bytes, records, sha256, run, verify, inspect, repetitions = 1 } = prepare(api, name)
   for (let i = 0; i < warmups; i++) verify(await run())
   const events = []
   const observer = new PerformanceObserver((list) => {
@@ -80,6 +80,7 @@ async function measure(name) {
       samples[0].allocatedMiB === null ? null : median(samples.map((s) => s.allocatedMiB)),
     gcMs: median(samples.map((s) => s.gcMs)),
     samples,
+    ...(inspect && { conversions: inspect() }),
   }
 }
 
@@ -124,7 +125,10 @@ async function main() {
   }
   const baseline = opts.baseline && JSON.parse(readFileSync(opts.baseline, 'utf8'))
   const api = await import(pathToFileURL(entry).href)
-  checkCore(api)
+  checkCore(
+    api,
+    names.some((name) => name.endsWith('-eager'))
+  )
   // Older comparison builds can still run the cases that predate metadata.
   if (names.includes('metadata-on') || names.includes('recovery-on')) checkRecordContract(api)
   const meta = {

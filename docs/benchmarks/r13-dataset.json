@@ -1,0 +1,90 @@
+{
+  "meta": {
+    "date": "2026-12-30T18:29:36.286Z",
+    "node": "v26.15.1",
+    "v8": "14.6.202.34-node.59",
+    "os": "win32 10.0.19045",
+    "arch": "x64",
+    "cpu": "AMD Ryzen 7 3700X 8-Core Processor",
+    "threads": 16,
+    "ramMiB": 32680,
+    "buildSHA256": "3ed1c1457ca4e3da04265cd7f5d85651a859ca033dbcde1822f90b2cdd0127a2",
+    "warmups": 1,
+    "runs": 3
+  },
+  "results": [
+    {
+      "name": "transactions-lazy",
+      "bytes": 1073741771,
+      "records": 15747,
+      "sha256": "750533e184d8f7e52b8657f65ad0cbc0cf95032a4d45fe5991fe003c17c41622",
+      "repetitions": 1,
+      "ms": 8529.485799999999,
+      "madMs": 4.106899999998859,
+      "MBps": 125.88587356578988,
+      "recordsPerSecond": 1846.1839751230962,
+      "processPeakMiB": 1115.9296875,
+      "allocatedMiB": 134.24178314208984,
+      "gcMs": 12.001399997621775,
+      "samples": [
+        {
+          "ms": 8553.9365,
+          "allocatedMiB": 136.27924346923828,
+          "gcMs": 12.001399997621775
+        },
+        {
+          "ms": 8529.485799999999,
+          "allocatedMiB": 134.24178314208984,
+          "gcMs": 9.872499998658895
+        },
+        {
+          "ms": 8525.3789,
+          "allocatedMiB": 133.36385345458984,
+          "gcMs": 12.240699991583824
+        }
+      ],
+      "conversions": {
+        "keys": 314970,
+        "strings": 47241,
+        "numbers": 15747
+      }
+    },
+    {
+      "name": "transactions-eager",
+      "bytes": 1073741771,
+      "records": 15747,
+      "sha256": "750533e184d8f7e52b8657f65ad0cbc0cf95032a4d45fe5991fe003c17c41622",
+      "repetitions": 1,
+      "ms": 24101.6667,
+      "madMs": 89.11149999999179,
+      "MBps": 44.55051944602652,
+      "recordsPerSecond": 653.35730495352,
+      "processPeakMiB": 1150.46484375,
+      "allocatedMiB": 6252.939888000488,
+      "gcMs": 114.09349999204278,
+      "samples": [
+        {
+          "ms": 24101.6667,
+          "allocatedMiB": 6252.939888000488,
+          "gcMs": 117.26110000163317
+        },
+        {
+          "ms": 24190.778199999993,
+          "allocatedMiB": 6254.550384521484,
+          "gcMs": 110.66449997201562
+        },
+        {
+          "ms": 23573.583400000003,
+          "allocatedMiB": 6251.77042388916,
+          "gcMs": 114.09349999204278
+        }
+      ],
+      "conversions": {
+        "keys": 31669619,
+        "strings": 23097384,
+        "numbers": 8949421
+      }
+    }
+  ],
+  "checks": []
+}

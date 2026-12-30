@@ -2,7 +2,7 @@
 
 ## Current bounds
 
-For a fixed selection, both modes scan O(N) bytes. Parser state grows with nesting depth and the largest buffered key or selected token. The tokenizer reuses its high-water capacity. Retained results, raw record copies and NDJSON line buffers add to that cost. With `collectResults: false`, root array items can be released after delivery.
+For a fixed selection, both modes scan O(N) bytes. Parser state grows with nesting depth and the largest buffered key or selected token. The tokenizer reuses its scratch buffer and can [shrink it after sustained lower usage](internals.md#allocation-discipline). This does not limit peak token size or guarantee an immediate drop in RSS. Retained results, raw record copies and NDJSON line buffers add to that cost. With `collectResults: false`, root array items can be released after delivery.
 
 ## Directive Execution Budget
 
@@ -27,6 +27,8 @@ npm run bench
 npm run bench:parallel
 npm run bench:full
 npm run bench -- --case metadata-off,metadata-on,recovery-off,recovery-on --warmups 10 --runs 15 --out data/metadata.json
+npm run bench -- --suite selection --warmups 5 --runs 11 --out data/selection.json
+npm run bench -- --suite selection-dataset --warmups 1 --runs 3 --out data/selection-dataset.json
 npm run bench -- --suite local,dataset --warmups 1 --runs 3 --out data/local.json
 ```
 
@@ -39,12 +41,43 @@ bytes include temporary objects. They do not measure retained heap.
 | Suite | Workload |
 | --- | --- |
 | `core` | Numeric and text projections, escaped UTF-8, buffer vs chunk sizes, output modes and deep nesting |
+| `text` | Repeated, colliding and unique ASCII, UTF-8 and JSON escapes around the short-string cache threshold |
+| `selection` | Three projection widths on numeric and nested text inputs, each with selective and forced conversion |
+| `selection-dataset` | The optional 1 GiB transaction projection with both conversion policies |
 | `stream` | 20,000 ordered NDJSON rows through the stream adapter, serial fallback and two or four workers |
 | `stress` | Two 50 MiB strings, one million NDJSON rows and one 1,000,000,000-byte JSON array |
 | `local` | Optional `data/large-file.json` event array projected to ID, actor login and repository name |
 | `dataset` | Optional `data/data_1gb.json` jsongen file with one transaction or log object per line inside the corresponding arrays |
 
 The default suites are `core,stream`. The full run adds `stress`, which needs memory for the 1 GB input buffer and process overhead. The two optional files are outside version control. Missing requested fixtures stop the run.
+
+### Scratch retention
+
+After building, run `node src/benchmarks/retention.mjs` or pass an alternative
+entry file as the first argument. The probe verifies 12 records with a selected
+1 MiB + 1 byte string and an ignored array, using 64 KiB chunks. It processes
+`gap` small documents after each record. It counts only allocations by
+`Tokenizer.grow`. The byte totals exclude initial and shrink allocations,
+decoded strings, retained results and GC. They do not measure peak RSS.
+
+| Ignored elements | Gap | Growths before R1.7 | Growths after | Final capacity after |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 5 | 5 | 2 MiB |
+| 512 | 0 | 60 | 5 | 2 MiB |
+| 2,048 | 64 | 60 | 5 | 2 MiB |
+| 0 | 205 | 60 | 60 | 64 KiB |
+| 0 | 1,000 | 60 | 60 | 64 KiB |
+
+The middle two cases trade higher retained capacity for fewer allocations.
+Growth allocated 48,758,784 bytes before and 4,063,232 bytes after.
+
+For the [timed runs](benchmarks/r17.json), the order was R1.6, R1.7, R1.7,
+R1.6 with three warmups and nine samples per case. Large string selection
+took 12.9% and 2.5% longer in the two pairs. The five other cases stayed
+within 3% in both pairs. Profile large strings separately before attributing
+the change to a specific code path.
+
+### Comparing builds
 
 For a focused comparison, use different output paths for the two builds. A negative time change means the second run took less time. The runner checks the case name, input SHA-256, record count and repetitions. It warns when runtime, hardware or sample counts differ.
 
@@ -63,6 +96,24 @@ Use `node src/benchmarks/run.mjs --entry path/to/dist/index.js` to measure an ex
 - Use decimal MB/s and projected records/s. JSON documents with a single root record count as one. For the optional dataset, count elements of the selected array. Both queries scan the entire file.
 - Request GC before each sample, outside the timer. Peak RSS covers the whole case process including fixtures, verification and workers. Allocation is the change in V8 `total_allocated_bytes` when available. GC time sums observed GC events starting inside the timing window. Both refer to the main isolate and exclude worker heaps. V8 heap allocation excludes external buffer storage and differs from retained memory.
 - The eager control overrides the internal materialization predicate on a fresh engine. It retains the same validation and selection rules and converts ignored scalars. This is a benchmark control only. The native and eager references use the same JSON number semantics as Strime.
+
+### Reading the selection reports
+
+[R1.3 measurements](benchmarks/r13.md) compare low, medium and full selection
+and include a transaction query on the local 1 GiB input.
+
+Pair cases ending in `-lazy` and `-eager` with the same prefix and input hash.
+Both scan the entire document in 64 KiB chunks. The timed difference includes
+buffering, decoding, cache effects, and the cost of the selection predicate.
+Full selection exposes the cost of checking selection when all values are needed.
+
+After the timed runs and the peak RSS reading, one additional verified pass
+counts calls to the tokenizer's string and numeric conversion methods.
+`conversions.keys` includes ASCII cache hits. `conversions.strings` counts
+string values, and `conversions.numbers` counts numeric values. These counters
+measure method calls, not heap allocations. The synthetic cases also assert
+the expected counts. The counters depend on the internal engine stack and
+tokenizer methods and should be reviewed if either changes.
 
 ## Historical benchmark results
 
